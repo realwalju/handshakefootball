@@ -734,7 +734,7 @@ export function followFrame(ball,active,aspect=1.5,out=null){
 }
 
 export function broadcastCameraPose(frame,lookAhead=null,outPos=null,outTarget=null){
-  const d=frame.distance*1.28;
+  const d=frame.distance*1.3-12.5; // close for normal play, pulls back as ball and player separate
   const tx=frame.focus.x+(lookAhead?.x||0),tz=frame.focus.z+(lookAhead?.z||0);
   const pos=outPos||new THREE.Vector3(),target=outTarget||new THREE.Vector3();
   target.set(tx,0,tz);
@@ -851,7 +851,7 @@ export function create3DView(canvas,onUnavailable=()=>{}){
   }));
   renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,qualityMonitor.quality==='high'?1.75:1.25));
   renderer.outputColorSpace=THREE.SRGBColorSpace;
-  renderer.toneMapping=THREE.AgXToneMapping;renderer.toneMappingExposure=1.25;
+  renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.05;
   renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFShadowMap;
   const world=createWorld();
   const maxAniso=Math.min(8,renderer.capabilities?.getMaxAnisotropy?.()||1);
