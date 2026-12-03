@@ -32,7 +32,7 @@ export function createServer(){
       }
       if(req.method==='POST'&&['/api/input','/api/action','/api/rematch','/api/leave'].includes(url.pathname)){
         const [r,t]=auth(req,url),data=await body(req),m=r.members[t];r.touched=Date.now();m.seen=Date.now();
-        if(url.pathname==='/api/action'&&(!['pass','through','shoot','switch','tackle'].includes(data.kind)||['x','y','power'].some(key=>data[key]!==undefined&&!Number.isFinite(data[key]))))throw fail(400,'Invalid action or direction');
+        if(url.pathname==='/api/action'&&(!['pass','through','shoot','lob','switch','tackle'].includes(data.kind)||['x','y','power'].some(key=>data[key]!==undefined&&!Number.isFinite(data[key]))))throw fail(400,'Invalid action or direction');
         if(url.pathname==='/api/input')m.input={x:Number.isFinite(data.x)?Math.max(-1,Math.min(1,data.x)):0,y:Number.isFinite(data.y)?Math.max(-1,Math.min(1,data.y)):0,sprint:!!data.sprint};
         if(url.pathname==='/api/action'&&r.members.every(m=>m?.stream)){if(Date.now()-(m.lastAction||0)>80){action(r.game,t,data.kind,data.x,data.y,data.power);m.lastAction=Date.now();}}
         if(url.pathname==='/api/rematch'&&r.game.phase==='ended'){r.votes[t]=true;if(r.votes.every(Boolean)){r.game=createGame();r.votes=[false,false];}}
@@ -41,7 +41,7 @@ export function createServer(){
       }
       if(req.method==='GET'&&url.pathname==='/health')return json(res,200,{ok:true});
       if(req.method==='GET'&&url.pathname==='/api/config')return json(res,200,{transport:'sse'});
-      const allowed={'/':'index.html','/index.html':'index.html','/style.css':'style.css','/client.js':'client.js','/engine.js':'engine.js','/view-3d.js':'view-3d.js','/three-LICENSE.txt':'three-LICENSE.txt'};
+      const allowed={'/':'index.html','/index.html':'index.html','/style.css':'style.css','/client.js':'client.js','/engine.js':'engine.js','/audio.js':'audio.js','/view-3d.js':'view-3d.js','/three-LICENSE.txt':'three-LICENSE.txt'};
       const name=allowed[url.pathname];if(req.method!=='GET'||!name)throw fail(404,'Not found');
       const data=await readFile(new URL(name,root));res.writeHead(200,{'Content-Type':name.endsWith('.html')?'text/html; charset=utf-8':name.endsWith('.css')?'text/css':name.endsWith('.js')?'text/javascript':'text/plain; charset=utf-8','Cache-Control':'no-cache','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});res.end(data);
     }catch(e){if(!res.headersSent)json(res,e.status||500,{error:e.status?e.message:'Something went wrong. Please try again.'});else res.end();}

@@ -4,6 +4,61 @@ const COLORS=['#ff836b','#8acbea'];let game=createGame(),mode='lobby',team=0,ses
 const keys=new Set(),touch={x:0,y:0,sprint:false},controller={index:null,x:0,y:0,sprint:false,buttons:[],shooting:false},renderPositions=new Map();
 let input={x:0,y:0,sprint:false};const ox=75,oy=60;canvas.width=2400;canvas.height=1600;ctx.scale(2,2);
 let requestedView='2d',view3D=null,loading3D=null,cameraMode='follow';
+let audio=null,hudSeq=null,momentUntil=0,haveSnapshot=false;
+// Audio is optional on older browsers and hosts that only serve the original asset list.
+if(globalThis.AudioContext||globalThis.webkitAudioContext)import('./audio.js').then(({createMatchAudio})=>{
+  audio=createMatchAudio();
+  const button=$('muteButton');
+  function showMute(){button.ariaPressed=String(audio.muted);button.textContent=audio.muted?'Sound off':'Sound on';}
+  function unlock(){try{audio.unlock();}catch{button.hidden=true;}}
+  button.hidden=false;showMute();
+  button.onclick=()=>{audio.setMuted(!audio.muted);showMute();unlock();};
+  for(const event of ['pointerdown','pointerup','keydown'])document.addEventListener(event,unlock,true);
+  if(navigator.userActivation?.hasBeenActive)unlock();
+  if(haveSnapshot)audio.update(game,mode==='practice'||connected&&onlineStatus==='connected');
+}).catch(()=>{});
+function cpuOptions(duration,difficulty){
+  return {duration:[180,300,480].includes(Number(duration))?Number(duration):180,difficulty:['easy','normal','hard'].includes(difficulty)?difficulty:'normal'};
+}
+let cpu=cpuOptions();
+try{const saved=JSON.parse(localStorage.getItem('touchline-cpu'));cpu=cpuOptions(saved?.duration,saved?.difficulty);}catch{}
+function matchClock(clock,duration=180){
+  const seconds=Math.ceil(Math.max(0,Math.min(clock??duration,duration)));
+  return `${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`;
+}
+const clubs=['CORAL FC','SKY UNITED'];
+function messageMoment(message,kickTeam){
+  if(/^GOAL(?:$|\s*[·!])/i.test(message)){
+    const scorer=message.includes('CORAL')?0:message.includes('SKY')?1:1-kickTeam;
+    return clubs[scorer]?'GOAL · '+clubs[scorer]:'GOAL';
+  }
+  if(/^HALF[ -]?TIME/.test(message))return 'HALF TIME';
+  if(/^FULL[ -]?TIME/.test(message))return 'FULL TIME';
+  if(/^FOUL/.test(message))return 'FOUL · FREE KICK';
+  return ['OFFSIDE','PENALTY','YELLOW CARD'].includes(message)?message:'';
+}
+const whistleMoments={offside:'OFFSIDE',foul:'FOUL · FREE KICK',penalty:'PENALTY',full:'FULL TIME'};
+function presentMatch(live){
+  haveSnapshot=true;audio?.update(game,live);
+  let moment=game.message!==lastMessage?messageMoment(game.message,game.kickTeam):'';
+  const first=hudSeq===null;hudSeq??=-Infinity;
+  for(const e of game.events||[]){
+    if(!(e.seq>hudSeq))continue;hudSeq=e.seq;if(first)continue;
+    if(e.type==='goal')moment='GOAL · '+clubs[e.team];
+    else if(e.type==='card')moment='YELLOW CARD';
+    else if(e.type==='whistle'&&whistleMoments[e.kind]&&(!moment||e.kind==='full'))moment=whistleMoments[e.kind];
+  }
+  lastMessage=game.message;
+  if(moment){
+    const banner=$('moment');banner.textContent=moment;
+    banner.dataset.team=String(clubs.findIndex(club=>moment.endsWith(club)));banner.dataset.card=String(moment==='YELLOW CARD');
+    banner.hidden=true;void banner.offsetWidth;banner.hidden=false;momentUntil=performance.now()+2400;
+  }
+}
+function resetPresentation(){
+  audio?.reset();haveSnapshot=false;hudSeq=null;lastMessage='';momentUntil=noticeUntil=0;
+  $('moment').hidden=$('matchNotice').hidden=true;
+}
 function updateViewUI(){const active=!!view3D&&requestedView==='3d';canvas.hidden=active;$('pitch3d').hidden=!active;$('view2dButton').ariaPressed=String(!active);$('view3dButton').ariaPressed=String(active);$('cameraButton').hidden=!active;$('viewHint').textContent=active?'3D prototype · same controls':'Try a new angle. Same match, same controls.';}
 function unavailable3D(){requestedView='2d';$('view3dButton').disabled=true;updateViewUI();$('viewHint').textContent='3D could not start in this browser. You can keep playing in 2D.';}
 async function chooseView(value){requestedView=value;if(value==='2d'){updateViewUI();return;}if(typeof WebGL2RenderingContext==='undefined'){unavailable3D();return;}if(!view3D){$('viewHint').textContent='Getting the 3D pitch ready…';try{loading3D??=import('./view-3d.js').then(module=>module.create3DView($('pitch3d'),unavailable3D));view3D=await loading3D;}catch{unavailable3D();return;}}updateViewUI();}
@@ -24,11 +79,11 @@ function pollController(now){
   const pads=[...navigator.getGamepads()].filter(Boolean);let pad=pads.find(item=>item.index===controller.index);
   if(!pad)pad=pads.find(item=>item.mapping==='standard')||pads[0];setController(pad);if(!pad)return;
   const pressed=index=>!!pad.buttons?.[index]?.pressed,justPressed=index=>pressed(index)&&!controller.buttons[index];
-  if($('help').open){controller.x=controller.y=0;controller.sprint=false;controller.buttons=Array.from(pad.buttons||[],button=>!!button.pressed);return;}
+  if($('help').open||$('cpuSetup').open){controller.x=controller.y=0;controller.sprint=false;controller.buttons=Array.from(pad.buttons||[],button=>!!button.pressed);return;}
   let x=deadzone(pad.axes?.[0]),y=deadzone(pad.axes?.[1]);
   if(pressed(14))x=-1;if(pressed(15))x=1;if(pressed(12))y=-1;if(pressed(13))y=1;
   const magnitude=Math.hypot(x,y);if(magnitude>1){x/=magnitude;y/=magnitude;}controller.x=x;controller.y=y;controller.sprint=pressed(7);input=readInput();
-  if(justPressed(0))sendAction('pass');if(justPressed(3))sendAction('through');if(justPressed(4))sendAction('switch');if(justPressed(1))sendAction('tackle');
+  if(justPressed(0))sendAction('pass');if(justPressed(3))sendAction('through');if(justPressed(5))sendAction('lob');if(justPressed(4))sendAction('switch');if(justPressed(1))sendAction('tackle');
   if(pressed(2)&&!controller.shooting&&mode!=='lobby'){controller.shooting=true;chargeStart=now;}
   if(!pressed(2)&&controller.shooting){sendAction('shoot',Math.min(1,.2+(now-chargeStart)/900));controller.shooting=false;chargeStart=0;}
   controller.buttons=Array.from(pad.buttons||[],button=>!!button.pressed);
@@ -38,26 +93,29 @@ async function api(path,data={},auth=true){const u=new URL(path,location.href);i
 function notify(message){$('matchNotice').textContent=message;$('matchNotice').hidden=false;noticeUntil=performance.now()+2500;}
 function sendAction(kind,power=.65){if(mode==='lobby')return;if(mode==='practice'){action(game,team,kind,input.x,input.y,power);return;}if(!connected)return;api('/api/action',{kind,x:input.x,y:input.y,power}).catch(e=>notify(e.message));}
 function clearInput(){keys.clear();touch.x=touch.y=0;touch.sprint=false;controller.x=controller.y=0;controller.sprint=false;controller.shooting=false;input=readInput();chargeStart=0;$('stick').style.transform='';if(mode==='online')api('/api/input',input).catch(()=>{});}
-function enterPractice(){leave(false);mode='practice';matchLayout(true);team=0;game=createGame();game.bot=[false,true];renderPositions.clear();$('lobby').hidden=true;$('leaveButton').hidden=false;$('roomBanner').hidden=true;uiStatus('WARM UP · VS COMPUTER',true);}
-function connect(s){session=s;mode='online';matchLayout(true);team=s.team;connected=false;onlineStatus='waiting';renderPositions.clear();try{sessionStorage.setItem('touchline-session',JSON.stringify(s));}catch{}$('lobby').hidden=true;$('leaveButton').hidden=false;$('roomBanner').hidden=false;$('roomCode').textContent=s.room;$('roomHint').textContent='Share the code with your opponent.';uiStatus('CONNECTING');
+function enterPractice(){leave(false);mode='practice';matchLayout(true);team=0;game=createGame(cpu);game.bot=[false,true];presentMatch(true);renderPositions.clear();$('lobby').hidden=true;$('leaveButton').hidden=false;$('roomBanner').hidden=true;uiStatus('PLAY VS CPU',true);}
+function connect(s){resetPresentation();session=s;mode='online';matchLayout(true);team=s.team;connected=false;onlineStatus='waiting';renderPositions.clear();try{sessionStorage.setItem('touchline-session',JSON.stringify(s));}catch{}$('lobby').hidden=true;$('leaveButton').hidden=false;$('roomBanner').hidden=false;$('roomCode').textContent=s.room;$('roomHint').textContent='Share the code with your opponent.';uiStatus('CONNECTING');
   if(transport==='poll'){syncRoom();return;}
   stream=new EventSource(`/api/events?room=${encodeURIComponent(s.room)}&token=${encodeURIComponent(s.token)}`);
   stream.onmessage=e=>applySnapshot(JSON.parse(e.data));
   stream.onerror=()=>{connected=false;uiStatus('RECONNECTING');notify('Connection lost. Reconnecting… Match paused.');};
 }
-function applySnapshot(data){game=data.game;lastPacket=performance.now();connected=true;onlineStatus=data.status;uiStatus(data.status==='connected'?'LIVE MATCH':data.status==='waiting'?'WAITING FOR RIVAL':'MATCH PAUSED',data.status==='connected');$('roomHint').textContent=data.status==='waiting'?'Waiting for your opponent to join.':data.status==='paused'?'Opponent disconnected. The match is paused.':'You are '+(team===0?'Coral FC · attack right →':'Sky United · attack left ←');if(data.rematch?.[team])$('rematchButton').textContent='Waiting for rival…';}
+function applySnapshot(data){if(haveSnapshot&&game.phase==='ended'&&data.game.phase!=='ended')resetPresentation();game=data.game;lastPacket=performance.now();connected=true;onlineStatus=data.status;presentMatch(data.status==='connected');uiStatus(data.status==='connected'?'LIVE MATCH':data.status==='waiting'?'WAITING FOR RIVAL':'MATCH PAUSED',data.status==='connected');$('roomHint').textContent=data.status==='waiting'?'Waiting for your opponent to join.':data.status==='paused'?'Opponent disconnected. The match is paused.':'You are '+(team===0?'Coral FC · attack right →':'Sky United · attack left ←');if(data.rematch?.[team])$('rematchButton').textContent='Waiting for rival…';}
 async function syncRoom(){if(inputBusy||mode!=='online'||!session)return;inputBusy=true;const activeSession=session;try{const data=await api('/api/sync',input);if(session===activeSession&&mode==='online')applySnapshot(data);}catch(e){if(session!==activeSession)return;connected=false;uiStatus('RECONNECTING');if(e.status===404||e.status===403){leave();$('error').textContent=e.message;}}finally{inputBusy=false;}}
-async function startRoom(join=false){$('error').textContent='';if(location.protocol==='file:'){notify('This downloaded demo supports warm-up. Run the included project for online rooms.');$('error').textContent='Online rooms require the included Node server.';return;}
+async function startRoom(join=false){$('error').textContent='';if(location.protocol==='file:'){notify('Play vs CPU is available offline. Run the included project for online rooms.');$('error').textContent='Online rooms require the included Node server.';return;}
   $('createButton').disabled=true;$('joinForm').querySelector('button').disabled=true;
   try{await networkReady;if(networkError)await configureNetwork();const s=await api(join?'/api/join':'/api/create',join?{room:$('roomInput').value}:{},false);connect(s);}catch(e){$('error').textContent=e.message;}finally{$('createButton').disabled=false;$('joinForm').querySelector('button').disabled=false;}
 }
-function leave(showLobby=true){if(stream){stream.close();stream=null;}if(session){api('/api/leave').catch(()=>{});session=null;}try{sessionStorage.removeItem('touchline-session');}catch{}mode='lobby';matchLayout(false);connected=false;clearInput();if(showLobby){game=createGame();renderPositions.clear();$('lobby').hidden=false;$('roomBanner').hidden=true;$('leaveButton').hidden=true;$('rematchButton').hidden=true;$('matchNotice').hidden=true;uiStatus('READY TO PLAY');}}
-$('createButton').onclick=()=>startRoom();$('joinForm').onsubmit=e=>{e.preventDefault();startRoom(true);};$('practiceButton').onclick=enterPractice;$('leaveButton').onclick=()=>leave();
-$('rematchButton').onclick=()=>{if(mode==='practice'){game=createGame();game.bot=[false,true];$('rematchButton').hidden=true;}else api('/api/rematch').catch(e=>notify(e.message));};
+function leave(showLobby=true){if(stream){stream.close();stream=null;}if(session){api('/api/leave').catch(()=>{});session=null;}try{sessionStorage.removeItem('touchline-session');}catch{}mode='lobby';matchLayout(false);connected=false;clearInput();resetPresentation();accumulator=0;if(showLobby){game=createGame();renderPositions.clear();$('lobby').hidden=false;$('roomBanner').hidden=true;$('leaveButton').hidden=true;$('rematchButton').hidden=true;$('matchNotice').hidden=true;uiStatus('READY TO PLAY');}}
+$('createButton').onclick=()=>startRoom();$('joinForm').onsubmit=e=>{e.preventDefault();startRoom(true);};$('leaveButton').onclick=()=>leave();
+$('practiceButton').onclick=()=>{$('cpuDuration').value=String(cpu.duration);$('cpuDifficulty').value=cpu.difficulty;$('cpuSetup').showModal();};
+$('closeSetup').onclick=()=>$('cpuSetup').close();
+$('cpuForm').onsubmit=e=>{e.preventDefault();cpu=cpuOptions($('cpuDuration').value,$('cpuDifficulty').value);try{localStorage.setItem('touchline-cpu',JSON.stringify(cpu));}catch{}$('cpuSetup').close();enterPractice();};
+$('rematchButton').onclick=()=>{if(mode==='practice')enterPractice();else api('/api/rematch').catch(e=>notify(e.message));};
 $('copyButton').onclick=async()=>{const link=new URL(location.href);link.search='';link.searchParams.set('room',session.room);if(requestedView==='3d')link.searchParams.set('view','3d');try{await navigator.clipboard.writeText(link.href);$('copyButton').textContent='Invite copied ✓';setTimeout(()=>$('copyButton').textContent='Copy invite ↗',2000);}catch{notify(`Share room code: ${session.room}`);}};
 $('helpButton').onclick=()=>{clearInput();$('help').showModal();};$('closeHelp').onclick=()=>$('help').close();
 document.querySelector('.brand').onclick=e=>{e.preventDefault();if(mode==='lobby')window.scrollTo({top:0,behavior:'smooth'});else notify('Use Leave match to return to the lobby.');};
-addEventListener('keydown',e=>{if(e.target.matches('input')||$('help').open)return;const k=e.key.toLowerCase();if(['arrowup','arrowdown','arrowleft','arrowright',' ','shift'].includes(k))e.preventDefault();keys.add(k);input=readInput();if(e.repeat)return;const map={j:'pass',l:'through',q:'switch',e:'tackle'};if(map[k])sendAction(map[k]);if(k==='k'&&mode!=='lobby')chargeStart=performance.now();});
+addEventListener('keydown',e=>{if(e.target.matches('input,select')||e.key===' '&&e.target.matches('button')||$('help').open||$('cpuSetup').open)return;const k=e.key.toLowerCase();if(['arrowup','arrowdown','arrowleft','arrowright',' ','shift'].includes(k))e.preventDefault();keys.add(k);input=readInput();if(e.repeat)return;const map={i:'lob',j:'pass',l:'through',q:'switch',e:'tackle'};if(map[k])sendAction(map[k]);if(k==='k'&&mode!=='lobby')chargeStart=performance.now();});
 addEventListener('keyup',e=>{const k=e.key.toLowerCase();keys.delete(k);input=readInput();if(k==='k'&&chargeStart){sendAction('shoot',Math.min(1,.2+(performance.now()-chargeStart)/900));chargeStart=0;}});
 addEventListener('blur',clearInput);document.addEventListener('visibilitychange',()=>{if(document.hidden)clearInput();});
 const joystick=$('joystick');let pointer=null;
@@ -89,23 +147,26 @@ function draw(now){const active=game.players[game.selected[team]];if(view3D&&req
     const x=ox+v.x,y=oy+v.y,selected=mode!=='lobby'&&p.id===game.selected[team],opponent=mode==='online'&&p.id===game.selected[1-team];
     ctx.save();ctx.translate(x,y);circle(1,5,11,'#07191155');if(selected){circle(0,0,15,null,'#d5f581',2);ctx.fillStyle='#d5f581';ctx.beginPath();ctx.moveTo(-4,-24);ctx.lineTo(4,-24);ctx.lineTo(0,-18);ctx.fill();}if(opponent)circle(0,0,14,null,'#ffffff66',1);
     circle(0,0,9,p.n===1?'#e4c76f':COLORS[p.team],'#112c30',1.5);line(p.fx*5,p.fy*5,p.fx*10,p.fy*10,'#172d34',2.8);
+    if(p.motionTime>0&&p.motion==='header')circle(0,-4,13,null,'#f0e5a7',1.5);
+    if(p.motionTime>0&&p.motion==='dive')circle(0,(p.diveDir||1)*9,11,null,'#d6ecca',1.5);
     ctx.font='bold 8px Arial';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillStyle='#142b30';ctx.fillText(p.n,0,1);
     if(selected){ctx.fillStyle='#10251c';ctx.fillRect(-13,19,26,3);ctx.fillStyle='#d5f581';ctx.fillRect(-13,19,26*p.stamina,3);}ctx.restore();
   }
-  const b=game.ball;circle(ox+b.x+1.5,oy+b.y+2,3.7,'#001b1955');circle(ox+b.x,oy+b.y,3.2,'#faf9e8','#182d2c',.9);circle(ox+b.x+.4,oy+b.y-.3,1,'#405249');ctx.globalAlpha=1;
+  const b=game.ball,z=Math.max(0,b.z||0),x=ox+b.x,y=oy+b.y-z*.5;circle(x+1.5,oy+b.y+2,3.7,'#001b1955');circle(x,y,3.2+Math.min(z*.025,1.7),'#faf9e8','#182d2c',.9);circle(x+.4,y-.3,1,'#405249');ctx.globalAlpha=1;
   if(chargeStart&&mode!=='lobby'&&active){const power=Math.min(1,(now-chargeStart)/900);ctx.fillStyle='#10211d';ctx.fillRect(ox+active.x-25,oy+active.y-38,50,5);ctx.fillStyle=power>.8?'#ff836b':'#d5f581';ctx.fillRect(ox+active.x-25,oy+active.y-38,50*power,5);}
   }
   drawRadar();
-  $('scoreA').textContent=game.score[0];$('scoreB').textContent=game.score[1];const seconds=Math.ceil(game.clock);$('clock').textContent=`${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`;
+  $('scoreA').textContent=game.score[0];$('scoreB').textContent=game.score[1];$('clock').textContent=matchClock(game.clock,game.duration);
   if(mode!=='lobby'){
     $('playerLabel').innerHTML=`<i class="selected-icon"></i> ${team===0?'CORAL':'SKY'} · #${active.n} ${active.role}`;
     $('eventLabel').textContent=active.controlTime>0?'FIRST TOUCH · NEXT ACTION CAN BE QUEUED':game.message;
-    let persistent='';if(mode==='online'&&!connected)persistent='RECONNECTING · MATCH PAUSED';else if(mode==='online'&&onlineStatus==='waiting')persistent=`ROOM ${session.room} · WAITING FOR YOUR RIVAL`;else if(mode==='online'&&onlineStatus==='paused')persistent='OPPONENT DISCONNECTED · MATCH PAUSED';else if(game.phase!=='playing')persistent=game.message;
-    if(persistent){$('matchNotice').textContent=persistent;$('matchNotice').hidden=false;}else if(now>noticeUntil)$('matchNotice').hidden=true;
+    let persistent='';if(mode==='online'&&!connected)persistent='RECONNECTING · MATCH PAUSED';else if(mode==='online'&&onlineStatus==='waiting')persistent=`ROOM ${session.room} · WAITING FOR YOUR RIVAL`;else if(mode==='online'&&onlineStatus==='paused')persistent='OPPONENT DISCONNECTED · MATCH PAUSED';else if(game.phase!=='playing'&&!messageMoment(game.message,game.kickTeam))persistent=game.message;
+    if(now>momentUntil)$('moment').hidden=true;
+    if(persistent){if($('matchNotice').textContent!==persistent)$('matchNotice').textContent=persistent;$('matchNotice').hidden=false;}else if(now>noticeUntil)$('matchNotice').hidden=true;
     $('rematchButton').hidden=game.phase!=='ended';if(game.phase!=='ended')$('rematchButton').textContent='Play again ↗';
   }
 }
-function frame(now){const elapsed=Math.min((now-lastTime)/1000,.1);lastTime=now;pollController(now);input=readInput();if(mode==='practice'){accumulator+=elapsed;let n=0;while(accumulator>=1/60&&n++<6){step(game,[input,{}],1/60);accumulator-=1/60;}}else accumulator=0;if(mode==='online'&&connected&&now-lastPacket>3000){connected=false;uiStatus('RECONNECTING');}draw(now);requestAnimationFrame(frame);}
+function frame(now){const elapsed=Math.min((now-lastTime)/1000,.1);lastTime=now;pollController(now);input=readInput();if(mode==='practice'){accumulator+=elapsed;let n=0;while(accumulator>=1/60&&n++<6){step(game,[input,{}],1/60);accumulator-=1/60;}presentMatch(true);}else accumulator=0;if(mode==='online'&&connected&&now-lastPacket>3000){connected=false;uiStatus('RECONNECTING');}if(mode==='online'&&haveSnapshot&&!connected)audio?.update(game,false);draw(now);requestAnimationFrame(frame);}
 const room=new URLSearchParams(location.search).get('room');if(room)$('roomInput').value=room.slice(0,6).toUpperCase();
 try{const s=JSON.parse(sessionStorage.getItem('touchline-session'));if(s?.token&&s.room&&location.protocol!=='file:')networkReady.then(()=>{if(!networkError)connect(s);else $('error').textContent=networkError.message;});}catch{}
 updateViewUI();if(new URLSearchParams(location.search).get('view')!=='2d'&&typeof WebGL2RenderingContext!=='undefined')chooseView('3d');
