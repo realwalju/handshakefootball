@@ -32,7 +32,7 @@ export function createServer(){
       }
       if(req.method==='POST'&&['/api/input','/api/action','/api/rematch','/api/leave'].includes(url.pathname)){
         const [r,t]=auth(req,url),data=await body(req),m=r.members[t];r.touched=Date.now();m.seen=Date.now();
-        if(url.pathname==='/api/action'&&(!['pass','through','shoot','switch','tackle'].includes(data.kind)||['x','y','power'].some(key=>data[key]!==undefined&&!Number.isFinite(data[key]))))throw fail(400,'Invalid action or direction');
+        if(url.pathname==='/api/action'&&(!['pass','through','shoot','lob','switch','tackle'].includes(data.kind)||['x','y','power'].some(key=>data[key]!==undefined&&!Number.isFinite(data[key]))))throw fail(400,'Invalid action or direction');
         if(url.pathname==='/api/input')m.input={x:Number.isFinite(data.x)?Math.max(-1,Math.min(1,data.x)):0,y:Number.isFinite(data.y)?Math.max(-1,Math.min(1,data.y)):0,sprint:!!data.sprint};
         if(url.pathname==='/api/action'&&r.members.every(m=>m?.stream)){if(Date.now()-(m.lastAction||0)>80){action(r.game,t,data.kind,data.x,data.y,data.power);m.lastAction=Date.now();}}
         if(url.pathname==='/api/rematch'&&r.game.phase==='ended'){r.votes[t]=true;if(r.votes.every(Boolean)){r.game=createGame();r.votes=[false,false];}}
