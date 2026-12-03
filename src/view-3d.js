@@ -234,7 +234,7 @@ function pitchMarkings(){
     color:0xf0f2e6,emissive:0xdde4d6,emissiveIntensity:.14,
     alphaMap:lineAlphaTexture(),transparent:true,alphaTest:.04,
     roughness:.82,metalness:0,depthWrite:false,
-    polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2,side:THREE.DoubleSide
+    polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2,side:THREE.DoubleSide,forceSinglePass:true
   });
   const markings=new THREE.Mesh(geometry,mat);
   markings.receiveShadow=true;markings.renderOrder=1;markings.name='pitch-markings';
@@ -361,7 +361,9 @@ function goal(side,netAlphaTex=createNetAlphaTexture()){
 export function updateGoalNets(world,game,now,dt=1/60){
   if(!world.goals)return;
   const isGoal=game?.phase==='goal';
-  const targetIdx=game?.ball?((game.ball.x<W/2)?0:1):-1;
+  // The engine resets the ball for kickoff in the same step, so read where it crossed from the goal event.
+  const goalEvent=isGoal&&Array.isArray(game.events)?[...game.events].reverse().find(e=>e?.type==='goal'):null;
+  const targetIdx=goalEvent&&typeof goalEvent.team==='number'?(goalEvent.team===0?1:0):game?.ball?((game.ball.x<W/2)?0:1):-1;
   for(let gIdx=0;gIdx<world.goals.length;gIdx++){
     const net=world.goals[gIdx]?.userData?.net;
     if(!net)continue;
@@ -369,8 +371,9 @@ export function updateGoalNets(world,game,now,dt=1/60){
     if(isGoal&&gIdx===targetIdx){
       if(!ud.goalActive){
         ud.goalActive=true;ud.rippleEnergy=1;
-        ud.impactY=THREE.MathUtils.clamp((game.ball.z||0)*SCALE+.31,.25,2.2);
-        ud.impactZ=THREE.MathUtils.clamp((game.ball.y-H/2)*SCALE,-3.4,3.4);
+        const crossZ=Number.isFinite(goalEvent?.z)?goalEvent.z:(game.ball.z||0),crossY=Number.isFinite(goalEvent?.y)?goalEvent.y:game.ball.y;
+        ud.impactY=THREE.MathUtils.clamp(crossZ*SCALE+.31,.25,2.2);
+        ud.impactZ=THREE.MathUtils.clamp((crossY-H/2)*SCALE,-3.4,3.4);
       }
     }else{
       ud.goalActive=false;
@@ -754,7 +757,7 @@ export function updateQualityMonitor(state,frameMs){
   const dt=Math.min(100,Math.max(1,frameMs));
   state.avgFrameMs=state.avgFrameMs*.9+dt*.1;
   if(state.quality==='high'){
-    if(state.avgFrameMs>22){state.slowMs+=dt;if(state.slowMs>=2000)state.quality='low';}
+    if(state.avgFrameMs>19){state.slowMs+=dt;if(state.slowMs>=2000)state.quality='low';}
     else{state.slowMs=Math.max(0,state.slowMs-dt*.5);}
   }
   return state.quality;
@@ -857,7 +860,10 @@ export function create3DView(canvas,onUnavailable=()=>{}){
   const maxAniso=Math.min(8,renderer.capabilities?.getMaxAnisotropy?.()||1);
   for(const t of world.userData.pitchTextures||[])if(t){t.anisotropy=maxAniso;t.needsUpdate=true;}
   let envRT=null;
-  try{
+  // PMREM and the composer render into half-float targets; without support they would draw blank frames.
+  const floatTargets=!!(renderer.extensions?.has?.('EXT_color_buffer_float')||renderer.extensions?.has?.('EXT_color_buffer_half_float'));
+  if(!floatTargets)qualityMonitor.quality='low';
+  if(floatTargets)try{
     const pmrem=new THREE.PMREMGenerator(renderer);
     pmrem.compileEquirectangularShader?.();
     const envScene=createNightEnvScene();
@@ -915,7 +921,7 @@ export function create3DView(canvas,onUnavailable=()=>{}){
     if(cameraMode==='wide'){
       sun.target.position.set(0,0,0);sun.position.set(-28,62,34);sun.target.updateMatrixWorld();
       if(lastShadowSpan!==-999){
-        Object.assign(sc,{left:-62,right:62,top:44,bottom:-44});sc.updateProjectionMatrix();lastShadowSpan=-999;
+        Object.assign(sc,{left:-68,right:68,top:54,bottom:-54});sc.updateProjectionMatrix();lastShadowSpan=-999;
       }
       return;
     }
@@ -931,7 +937,7 @@ export function create3DView(canvas,onUnavailable=()=>{}){
   const resize=()=>{
     const rect=canvas.parentElement.getBoundingClientRect(),width=Math.max(1,Math.round(rect.width)),height=Math.max(1,Math.round(rect.height));
     renderer.setSize(width,height,false);
-    composer?.setPixelRatio?.(renderer.getPixelRatio());
+    composer?.setPixelRatio?.(Math.min(renderer.getPixelRatio(),Math.sqrt(2.4e6/Math.max(1,width*height))));
     composer?.setSize(Math.max(32,width),Math.max(32,height));
     world.camera.aspect=width/height;
     world.camera.fov=cameraMode==='wide'?WIDE_FOV:BROADCAST_FOV;
@@ -944,7 +950,7 @@ export function create3DView(canvas,onUnavailable=()=>{}){
     setCameraMode(value){cameraMode=value;cameraReady=false;lastShadowSpan=-1;resize();},
     render(game,{team=0,mode='lobby',input={},chargeStart=0,now=0}={}){
       const rawMs=prevPerf>0?now-prevPerf:0;prevPerf=now;
-      if(rawMs>0&&rawMs<250&&qualityMonitor.quality==='high'){
+      if(rawMs>0&&rawMs<1000&&!globalThis.document?.hidden&&qualityMonitor.quality==='high'){
         if(updateQualityMonitor(qualityMonitor,rawMs)==='low'){applyQuality('low');resize();}
       }
       const dt=Math.min(.1,Math.max(1/240,(now-lastTime)/1000));lastTime=now;
@@ -1012,7 +1018,7 @@ export function create3DView(canvas,onUnavailable=()=>{}){
         updateShadowFrustum(0,0,62);
       }
       if(composer&&qualityMonitor.quality==='high'){
-        try{composer.render(dt);}catch{teardownComposer();renderer.render(world.scene,world.camera);}
+        try{composer.render(dt);}catch{teardownComposer();renderer.setRenderTarget(null);renderer.autoClear=true;renderer.render(world.scene,world.camera);}
       }else{
         renderer.render(world.scene,world.camera);
       }
@@ -1022,6 +1028,8 @@ export function create3DView(canvas,onUnavailable=()=>{}){
       teardownComposer();
       if(envRT){envRT.dispose();envRT=null;world.scene.environment=null;}
       if(world.keyLight?.shadow?.map){world.keyLight.shadow.map.dispose();world.keyLight.shadow.map=null;}
+      for(const model of world.players.values())model.userData.mesh?.skeleton?.dispose();
+      world.crowd?.dispose?.();
       disposeSceneObjects(world.scene);
       renderer.dispose();
     }

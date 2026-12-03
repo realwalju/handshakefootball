@@ -510,7 +510,7 @@ export function step(g,inputs=[{},{}],dt=1/30) {
       // Off the woodwork: back into play, still live.
       const bar=z>CROSSBAR-1&&off<GOAL_HALF-1.5;b.x=b.x<0?2:W-2;b.vx=-b.vx*.5;b.vy=b.vy*.6+(bar?0:(b.y<H/2?-1:1)*35);b.vz=bar?-Math.abs(b.vz)*.4:b.vz;
       b.lock=.08;b.shot=false;b.offside=null;g.message=bar?'OFF THE BAR':'OFF THE POST';emit(g,'post');
-    }else if(off<GOAL_HALF&&z<CROSSBAR){const scorer=b.x>W?0:1;g.score[scorer]++;g.phase='goal';g.pause=2;g.message=`GOAL · ${scorer===0?'CORAL':'SKY'}`;emit(g,'goal',{team:scorer});emit(g,'whistle',{kind:'goal'});resetPositions(g,1-scorer);}
+    }else if(off<GOAL_HALF&&z<CROSSBAR){const scorer=b.x>W?0:1;g.score[scorer]++;g.phase='goal';g.pause=2;g.message=`GOAL · ${scorer===0?'CORAL':'SKY'}`;emit(g,'goal',{team:scorer,y:Math.round(b.y),z:Math.round(b.z||0)});emit(g,'whistle',{kind:'goal'});resetPositions(g,1-scorer);}
     else{const defending=b.x<0?0:1,miss=b.shot?(z>=CROSSBAR?'OVER THE BAR':'WIDE'):null;if(miss)emit(g,'miss');
       if(b.last===defending)restart(g,1-defending,b.x<0?18:W-18,b.y<H/2?18:H-18,'CORNER');else restart(g,defending,b.x<0?95:W-95,340,miss||'GOAL KICK');}
   }else if(b.y<0||b.y>H)restart(g,1-b.last,b.x,b.y<0?12:H-12,'THROW IN');

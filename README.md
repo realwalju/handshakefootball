@@ -27,7 +27,7 @@ Open http://localhost:3000, or http://localhost:3000/?view=3d for the 3D experim
 
 ## Basic 3D experiment
 
-The 3D view uses Three.js, served from this project, with articulated footballers, team kits and jersey numbers, a proportionally smaller faceted ball, goals and nets, pitch markings, lighting, and shadows. Player movement drives a speed- and acceleration-aware running animation. The lime selection marker, aiming arrow, stamina bar, and shot charge remain visible in 3D.
+The 3D view uses Three.js, served from this project. Each footballer is a smooth skinned athlete on a 17-bone skeleton, built in code (`src/athlete.js`) with a per-player kit texture: pattern, crest, front number, surname and back number, socks, boots, keeper gloves, face and varied hair and skin. The stadium, crowd, floodlights, mown pitch, line paint, ball and nets are procedural too (`src/view-3d.js`), lit with image-based night lighting, soft shadows that follow play, and light bloom/anti-aliasing that switch off automatically on slower devices. No downloaded models, images or fonts.
 
 This is a visual experiment using the existing shared match simulation. The ball and players still move on a flat pitch; there is no aerial physics. Camera orientation stays aligned with the pitch so WASD/arrows, passing, shooting, and switching retain their controls. Each opponent can choose either view, and copied invites preserve the 3D option. Browsers that cannot start WebGL2 keep the 2D view.
 

@@ -173,9 +173,12 @@ function buildBody(look){
 }
 
 // ---------- textures ----------
+// First canvas type whose 2D context actually works (allocation can fail on some browsers).
 const canvasFactory=()=>{
-  if(typeof OffscreenCanvas!=='undefined')return (w,h)=>new OffscreenCanvas(w,h);
-  if(typeof document!=='undefined'&&document.createElement)return (w,h)=>Object.assign(document.createElement('canvas'),{width:w,height:h});
+  const makers=[];
+  if(typeof OffscreenCanvas!=='undefined')makers.push((w,h)=>new OffscreenCanvas(w,h));
+  if(typeof document!=='undefined'&&document.createElement)makers.push((w,h)=>Object.assign(document.createElement('canvas'),{width:w,height:h}));
+  for(const make of makers){try{if(make(4,4).getContext('2d'))return make;}catch{}}
   return null;
 };
 function fillRegion(ctx,name,style,pad=2){const [x,y,w,h]=REGION[name];ctx.fillStyle=style;ctx.fillRect(x-pad,y-pad,w+pad*2,h+pad*2);}
@@ -260,11 +263,13 @@ export function createPlayerModel(player){
   BONES.forEach(([,parent,p],i)=>{bones[i].position.set(...p);if(parent>=0)bones[parent].add(bones[i]);});
   const geometry=buildBody(look);
   const material=new THREE.MeshStandardMaterial({color:0xffffff,roughness:.68,metalness:0});
-  if(make){
+  try{
+    if(!make)throw new Error('no 2D canvas');
     const maps=getSharedMaps(make),atlas=maps.texture(paintAtlas(look,make),true);
     Object.assign(material,{map:atlas,roughnessMap:maps.roughness,normalMap:maps.normal,normalScale:new THREE.Vector2(.55,.55)});
-  }else material.color.set(look.kit.shirt);
-  const mesh=new THREE.SkinnedMesh(geometry,material);mesh.name='athlete';mesh.castShadow=true;mesh.receiveShadow=true;mesh.frustumCulled=false;
+  }catch{material.color.set(look.kit.shirt);}
+  const mesh=new THREE.SkinnedMesh(geometry,material);mesh.name='athlete';mesh.castShadow=true;mesh.receiveShadow=true;
+  mesh.boundingSphere=new THREE.Sphere(new THREE.Vector3(0,1,0),2.6); // covers headers and full-length dives, so culling stays safe
   mesh.add(bones[0]);root.add(mesh);root.updateMatrixWorld(true);mesh.bind(new THREE.Skeleton(bones));
   shadowTexture??=contactShadowTexture();
   const shadow=new THREE.Mesh(new THREE.PlaneGeometry(1.5,1.5),new THREE.MeshBasicMaterial({map:shadowTexture,transparent:true,opacity:.55,depthWrite:false}));
