@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import {createWorld,createPlayerModel,updatePlayerModel,updateBall,updateCrowd,fitWideCamera,followFrame} from '../src/view-3d.js';
+import {createWorld,createPlayerModel,updatePlayerModel,updateBall,updateCrowd,fitWideCamera,followFrame,broadcastCameraPose,updateGoalNets,selectQuality,createQualityMonitor,updateQualityMonitor} from '../src/view-3d.js';
 import {W,H} from '../public/engine.js';
 
 test('3D world has 22 articulated players, two goals and a grounded ball',()=>{
@@ -143,5 +143,101 @@ test('stadium builds cleanly with low draw calls, animated crowd and unobstructe
     const frame=followFrame(new THREE.Vector3(bx,0,bz),new THREE.Vector3(ax,0,az),1.5);
     const camPos=new THREE.Vector3(frame.focus.x,frame.distance*.75,frame.focus.z+frame.distance*.66);
     assertClear(camPos,bx,bz,'follow-ball');assertClear(camPos,ax,az,'follow-active');
+  }
+});
+
+test('ball uses smooth PBR clearcoat material and rotates sensibly on the ground and in the air',()=>{
+  const world=createWorld();
+  assert.equal(world.ball.geometry.type,'SphereGeometry');
+  assert.ok(world.ball.material.isMeshPhysicalMaterial&&world.ball.material.clearcoat>0);
+  assert.ok(world.ball.material.map&&world.ball.material.bumpMap);
+
+  updateBall(world,{x:W/2,y:H/2,vx:0,vy:0,z:0},1/60);
+  const startQuat=world.ball.quaternion.clone();
+  updateBall(world,{x:W/2+2,y:H/2,vx:120,vy:0,z:0},1/60);
+  const rollAngle=startQuat.angleTo(world.ball.quaternion);
+  const expectedAngle=(120*.1/60)/.3;
+  assert.ok(Math.abs(rollAngle-expectedAngle)<.05,`expected roll ~${expectedAngle}, got ${rollAngle}`);
+  assert.ok(world.ball.quaternion.z<0,'rolling toward +X rotates top around -Z');
+
+  const midQuat=world.ball.quaternion.clone();
+  updateBall(world,{x:W/2+4,y:H/2+1.5,vx:80,vy:60,z:25},1/60);
+  assert.ok(midQuat.angleTo(world.ball.quaternion)>.05,'ball retains spin in the air');
+});
+
+test('goals feature painted-metal posts, stanchions and box nets that ripple on goals',()=>{
+  const world=createWorld();
+  for(const name of ['goal-left','goal-right']){
+    const g=world.scene.getObjectByName(name);
+    assert.ok(g,`missing ${name}`);
+    const posts=g.getObjectByName('goal-posts');
+    const stanchions=g.getObjectByName('goal-stanchions');
+    const net=g.getObjectByName('goal-net');
+    assert.ok(posts&&posts.castShadow&&posts.material.clearcoat>0);
+    assert.ok(stanchions);
+    assert.ok(net&&net.material.alphaMap&&net.material.transparent&&net.material.side===THREE.DoubleSide);
+  }
+  const leftNet=world.scene.getObjectByName('goal-left').getObjectByName('goal-net');
+  const before=new Float32Array(leftNet.geometry.attributes.position.array);
+  updateGoalNets(world,{phase:'goal',ball:{x:10,y:H/2,z:10}},1000,1/60);
+  const after=leftNet.geometry.attributes.position.array;
+  let maxDelta=0;
+  for(let i=0;i<before.length;i++)maxDelta=Math.max(maxDelta,Math.abs(after[i]-before[i]));
+  assert.ok(maxDelta>.02,'goal net ripples on goal');
+});
+
+test('pitch turf, markings, smooth stadium materials and night key light are properly configured',()=>{
+  const world=createWorld();
+  const turf=world.scene.getObjectByName('pitch-turf');
+  assert.ok(turf&&turf.receiveShadow&&turf.material.map&&turf.material.normalMap&&turf.material.roughnessMap);
+  const markings=world.scene.getObjectByName('pitch-markings');
+  assert.ok(markings&&markings.receiveShadow&&markings.material.alphaMap&&markings.material.polygonOffset);
+  assert.ok(world.keyLight&&world.keyLight.castShadow&&world.keyLight.shadow.mapSize.x===2048);
+  assert.equal(world.keyLight.target.parent,world.scene);
+  world.scene.traverse(obj=>{
+    if(obj.name==='stadium-stands'||obj.name==='stadium-crowd'){
+      assert.notEqual(obj.material.flatShading,true);
+    }
+  });
+});
+
+test('quality selection and adaptive frame-time monitor switch cleanly between high and low',()=>{
+  assert.equal(selectQuality({width:1280,height:720,dpr:1.5,coarsePointer:false,hardwareConcurrency:8}),'high');
+  assert.equal(selectQuality({width:390,height:844,dpr:2,coarsePointer:true,hardwareConcurrency:6}),'low');
+  assert.equal(selectQuality({width:640,height:480,dpr:1,coarsePointer:false,hardwareConcurrency:8}),'low');
+  assert.equal(selectQuality({width:1280,height:720,dpr:1,coarsePointer:false,hardwareConcurrency:2}),'low');
+
+  const monitor=createQualityMonitor('high');
+  for(let i=0;i<150;i++)assert.equal(updateQualityMonitor(monitor,16.6),'high');
+  for(let i=0;i<30;i++)updateQualityMonitor(monitor,26);
+  assert.equal(monitor.quality,'high','transient slowdown does not immediately downgrade');
+  for(let i=0;i<100;i++)updateQualityMonitor(monitor,28);
+  assert.equal(monitor.quality,'low','sustained >22ms frame time downgrades to low');
+});
+
+test('TV broadcast camera framing keeps ball and controlled player in view across aspects',()=>{
+  const world=createWorld();
+  const blockers=[];
+  world.scene.traverse(obj=>{
+    if(['stadium-stands','perimeter-boards','floodlight-towers','stadium-crowd'].includes(obj.name))blockers.push(obj);
+  });
+  const raycaster=new THREE.Raycaster(),dir=new THREE.Vector3(),target=new THREE.Vector3();
+  const spots=[[0,0],[W/20,H/20],[-W/20,H/20],[W/20,-H/20],[-W/20,-H/20],[0,H/20],[0,-H/20]];
+  for(const aspect of [.75,1.2,1.5,2]){
+    const cam=new THREE.PerspectiveCamera(32,aspect,.1,1000);
+    for(const [bx,bz] of spots)for(const [ax,az] of spots){
+      const frame=followFrame(new THREE.Vector3(bx,0,bz),new THREE.Vector3(ax,0,az),aspect);
+      const look=new THREE.Vector3(Math.min(1,aspect)*4,0,Math.min(1,aspect)*2.2);
+      const pose=broadcastCameraPose(frame,look);
+      cam.position.copy(pose.position);cam.lookAt(pose.target);cam.updateMatrixWorld(true);
+      for(const [px,pz] of [[bx,bz],[ax,az]]){
+        const ndc=new THREE.Vector3(px,1,pz).project(cam);
+        assert.ok(Math.abs(ndc.x)<=.94&&Math.abs(ndc.y)<=.94,`clipped broadcast at aspect ${aspect} (${px},${pz})`);
+        target.set(px,.5,pz);dir.copy(target).sub(cam.position);
+        const dist=dir.length();
+        raycaster.set(cam.position,dir.normalize());raycaster.far=dist-.2;
+        assert.equal(raycaster.intersectObjects(blockers,false).length,0,'broadcast sightline blocked');
+      }
+    }
   }
 });
