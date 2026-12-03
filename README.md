@@ -49,6 +49,7 @@ Open `touchline-duel-demo.html` directly in a browser. This self-contained demo 
 | Sprint | Shift | RT / R2 |
 | Pass | J | A / × |
 | Through ball | L | Y / △ |
+| Lofted pass / cross | I | RB / R1 |
 | Shoot | Hold K, then release | Hold X / □, then release |
 | Switch defender | Q | LB / L1 |
 | Tackle | E | B / ○ |
