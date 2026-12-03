@@ -1,17 +1,11 @@
 import * as THREE from 'three';
 import {W,H} from '../public/engine.js';
+import {createPlayerModel,updatePlayerModel} from './athlete.js';
 
 const SCALE=.1,HALF_X=W*SCALE/2,HALF_Z=H*SCALE/2;
 const KIT=[0xff836b,0x8acbea],SKIN=[0xdca578,0xa16a48,0x754b36,0xe7ba93,0xbc8159];
 const solid=color=>new THREE.MeshStandardMaterial({color,roughness:.9,flatShading:true});
 const white=solid(0xf0f1dd),dark=solid(0x203039);
-const shapes={
-  body:new THREE.CapsuleGeometry(.43,.72,3,8),head:new THREE.SphereGeometry(.32,8,6),
-  boot:new THREE.BoxGeometry(.26,.14,.44),hand:new THREE.SphereGeometry(.13,7,5),
-  upper:new THREE.CylinderGeometry(.135,.12,.4,6),lower:new THREE.CylinderGeometry(.12,.1,.37,6),
-  shorts:new THREE.BoxGeometry(.75,.4,.54),hair:new THREE.SphereGeometry(.335,8,4,0,Math.PI*2,0,Math.PI/2)
-};
-const _axis=new THREE.Vector3();
 function mesh(geometry,material,parent,x=0,y=0,z=0){
   const object=new THREE.Mesh(geometry,material);object.position.set(x,y,z);parent.add(object);return object;
 }
@@ -44,99 +38,8 @@ function softRadialTexture(r,g,b,power=1.8,size=32){
   const tex=new THREE.DataTexture(data,size,size,THREE.RGBAFormat);tex.needsUpdate=true;return tex;
 }
 
-// This little articulated model can later be replaced with a rigged GLTF asset.
-export function createPlayerModel(player){
-  const root=new THREE.Group();root.name=`player-${player.id}`;
-  root.scale.setScalar(.68);
-  const rig=new THREE.Group();root.add(rig);
-  const body=new THREE.Group();rig.add(body);
-  const skin=solid(SKIN[player.id%SKIN.length]),shirt=solid(player.n===1?0xe4c76f:KIT[player.team]);
-  const torso=mesh(shapes.body,shirt,body,0,1.55);torso.castShadow=true;
-  mesh(shapes.shorts,dark,body,0,.88);
-  const head=mesh(shapes.head,skin,body,0,2.48);head.castShadow=true;
-  mesh(shapes.hair,solid(player.id%3===0?0x9d704c:0x302722),body,0,2.5);
-  mesh(new THREE.BoxGeometry(.55,.1,.04),white,body,0,1.64,.42);
-  const limbs=[];
-  for(const side of [-1,1]){
-    const arm=new THREE.Group();arm.position.set(side*.54,1.93,0);body.add(arm);
-    mesh(shapes.upper,shirt,arm,0,-.2);arm.rotation.z=side*.12;
-    const elbow=new THREE.Group();elbow.position.y=-.4;arm.add(elbow);mesh(shapes.lower,skin,elbow,0,-.18);mesh(shapes.hand,skin,elbow,0,-.42);
-    const leg=new THREE.Group();leg.position.set(side*.22,.8,0);rig.add(leg);
-    mesh(shapes.upper,dark,leg,0,-.2);const knee=new THREE.Group();knee.position.y=-.4;leg.add(knee);
-    mesh(shapes.lower,white,knee,0,-.18);const foot=mesh(shapes.boot,dark,knee,0,-.36,.13);
-    limbs.push({arm,leg,side,knee,elbow,foot});
-  }
-  const shadow=mesh(new THREE.CircleGeometry(.88,16),new THREE.MeshBasicMaterial({color:0x071d22,transparent:true,opacity:.2,depthWrite:false}),root,0,.045);
-  shadow.rotation.x=-Math.PI/2;
-  root.userData={rig,body,head,shadow,limbs,initialized:false,jerseyNumber:player.n,gaitPhase:player.id*2.39996,moveBlend:0,lastSpeed:0,lastMotion:null,motionDuration:0};
-  return root;
-}
-
-const MOTION_DURATIONS={kick:.32,lob:.38,tackle:.4,block:.34,header:.42,dive:.5,touch:.38};
-export function updatePlayerModel(model,player,now,dt=1/60,interpolate=false,prediction=0){
-  const x=(THREE.MathUtils.clamp(player.x+player.vx*prediction,9,W-9)-W/2)*SCALE,z=(THREE.MathUtils.clamp(player.y+player.vy*prediction,9,H-9)-H/2)*SCALE;
-  const blend=interpolate?1-Math.exp(-22*dt):1;
-  const fresh=!model.userData.initialized||Math.hypot(model.position.x-x,model.position.z-z)>12;
-  if(fresh){model.position.set(x,0,z);model.userData.initialized=true;model.rotation.y=Math.atan2(player.fx,player.fy);}
-  else{model.position.x+=(x-model.position.x)*blend;model.position.z+=(z-model.position.z)*blend;}
-  const direction=Math.atan2(player.fx,player.fy),delta=direction-model.rotation.y;
-  const turn=Math.atan2(Math.sin(delta),Math.cos(delta));model.rotation.y+=turn*(1-Math.exp(-14*dt));
-  const speed=Math.hypot(player.vx,player.vy),targetStride=Math.min(speed/72,1.18);
-  model.userData.moveBlend+=(targetStride-model.userData.moveBlend)*(1-Math.exp(-10*dt));
-  model.userData.gaitPhase+=speed/(30+player.id%5)*Math.PI*2*dt;
-  const phase=model.userData.gaitPhase,stride=model.userData.moveBlend,{rig,body,shadow,limbs}=model.userData;
-  const acceleration=(speed-model.userData.lastSpeed)/Math.max(dt,1/240);model.userData.lastSpeed=speed;
-  const breathing=Math.sin(now*.0018+player.id)*.008*(1-Math.min(1,stride));
-  rig.position.set(0,0,0);rig.quaternion.identity();shadow.position.set(0,.045,0);shadow.scale.set(1,1,1);
-  body.position.y=Math.abs(Math.cos(phase))*.045*stride+breathing;body.position.x=Math.sin(phase)*.018*stride;
-  body.rotation.x=.065*stride+THREE.MathUtils.clamp(acceleration/950,-.065,.09);body.rotation.y=THREE.MathUtils.clamp(turn,-.5,.5)*.3*stride;body.rotation.z=-Math.sin(phase)*.018*stride;
-  const mt=player.motionTime||0,motionType=player.motion;
-  if(mt>0){
-    const base=MOTION_DURATIONS[motionType]||.38;
-    if(motionType!==model.userData.lastMotion||mt>model.userData.motionDuration)model.userData.motionDuration=Math.max(base,mt);
-    model.userData.lastMotion=motionType;
-  }else{model.userData.lastMotion=null;model.userData.motionDuration=0;}
-  const motion=mt>0?Math.sin(Math.min(1,mt/model.userData.motionDuration)*Math.PI):0;
-  let diveX=0,diveZ=0;
-  if(motion>0&&motionType==='header'){
-    rig.position.y+=(.4/.68)*motion;shadow.scale.setScalar(1-.25*motion);body.rotation.x+=.45*motion;
-  }else if(motion>0&&motionType==='lob'){
-    body.rotation.x-=.16*motion;
-  }else if(motion>0&&motionType==='dive'){
-    const diveDir=player.diveDir<0?-1:1,cos=Math.cos(model.rotation.y),sin=Math.sin(model.rotation.y);
-    diveX=-diveDir*sin;diveZ=diveDir*cos;
-    rig.quaternion.setFromAxisAngle(_axis.set(diveZ,0,-diveX),1.32*motion);
-    rig.position.y=.34*motion;shadow.position.set(diveX*.75*motion,.045,diveZ*.75*motion);shadow.scale.setScalar(1+.2*motion);
-  }else if(player.celebrate){
-    body.position.y+=Math.abs(Math.sin(now*.009+player.id))*.16;
-  }
-  for(const {arm,leg,side,knee,elbow,foot} of limbs){
-    const swing=Math.sin(phase+(side>0?0:Math.PI));
-    leg.rotation.x=swing*.58*stride;leg.position.y=.8+Math.max(0,-swing)*.035*stride;
-    arm.rotation.x=-swing*.46*stride;arm.rotation.z=side*(.12+.025*stride);
-    knee.rotation.x=(Math.max(0,-swing)*.72+Math.max(0,Math.cos(phase+(side>0?0:Math.PI)))*.18)*stride;
-    elbow.rotation.x=-.22-.3*Math.max(0,swing)*stride;foot.rotation.x=-leg.rotation.x*.2-knee.rotation.x*.24;
-    if(motion>0){
-      if(motionType==='block'){
-        arm.rotation.z+=side*.7*motion;arm.rotation.x-=.35*motion;knee.rotation.x+=.22*motion;
-      }else if(motionType==='header'){
-        arm.rotation.z+=side*.85*motion;arm.rotation.x-=.22*motion;elbow.rotation.x=-.45*motion;
-        leg.rotation.x-=.24*motion;knee.rotation.x+=.58*motion;
-      }else if(motionType==='dive'){
-        arm.rotation.z=side*.14*(1-motion);arm.rotation.x-=2.85*motion;elbow.rotation.x*=1-motion;
-        leg.rotation.x=(side>0?.18:-.12)*motion;knee.rotation.x=(side>0?.22:.08)*motion;
-      }else if(motionType==='lob'){
-        arm.rotation.z+=side*.32*motion;arm.rotation.x+=(side<0?-.42:.25)*motion;
-        if(side===1){leg.rotation.x-=motion*1.48;knee.rotation.x+=motion*.12;foot.rotation.x-=motion*.28;}
-      }else if(side===1){
-        leg.rotation.x-=motion*(motionType==='kick'?1.02:motionType==='touch'?.42:.52);
-        knee.rotation.x+=motion*.28;foot.rotation.x-=motion*.18;
-      }
-    }else if(player.celebrate){
-      arm.rotation.z+=side*.45;arm.rotation.x-=2.35+Math.sin(now*.01+player.id+side)*.25;elbow.rotation.x=-.3;
-    }
-  }
-}
+// Players are realistic skinned athletes built in ./athlete.js.
+export {createPlayerModel,updatePlayerModel};
 
 export function updateBall(world,ball,dt=1/60,interpolate=false,prediction=0){
   const bx=(ball.x+(ball.vx||0)*prediction-W/2)*SCALE,bz=(ball.y+(ball.vy||0)*prediction-H/2)*SCALE;
@@ -445,26 +348,12 @@ export function createWorld(){
   return {scene,camera,players,ball,ballShadow,selected,opponent,receiver,energy,energyFill,charge,chargeFill,aim,crowd,flags,userData:{crowdBaseY:baseY,crowdPhase:0,ballInitialized:false}};
 }
 
-function addJerseyNumbers(players){
-  const materials=new Map();
-  for(const model of players.values()){
-    const number=model.userData.jerseyNumber;
-    if(!materials.has(number)){
-      const canvas=document.createElement('canvas');canvas.width=canvas.height=128;
-      const context=canvas.getContext('2d');context.fillStyle='#182c32';context.font='bold 88px Arial';context.textAlign='center';context.textBaseline='middle';context.fillText(number,64,67);
-      const texture=new THREE.CanvasTexture(canvas);texture.colorSpace=THREE.SRGBColorSpace;
-      materials.set(number,new THREE.MeshBasicMaterial({map:texture,transparent:true,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-1}));
-    }
-    for(const side of [-1,1]){const label=mesh(new THREE.PlaneGeometry(.51,.51),materials.get(number),model.userData.body,0,1.5,side*.445);if(side<0)label.rotation.y=Math.PI;}
-  }
-}
-
 export function create3DView(canvas,onUnavailable=()=>{}){
   const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
   renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.75));renderer.outputColorSpace=THREE.SRGBColorSpace;
   renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.15;
   renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFShadowMap;
-  const world=createWorld();addJerseyNumbers(world.players);
+  const world=createWorld();
   let cameraMode='follow',lastTime=0,lastGame=null,snapshotAt=0,cameraReady=false,cameraDistance=38,lastScore=[0,0],goalScorer=-1;
   const focus=new THREE.Vector3(),direction=new THREE.Vector3();
   const resize=()=>{
