@@ -15,6 +15,7 @@ export const KEEPER_KITS=[
   {shirt:'#e3c04f',shade:'#bf9b2f',trim:'#1d1d1d',shorts:'#1d1d1d',socks:'#e3c04f',band:'#1d1d1d',number:'#1d1d1d',outline:'#e3c04f',pattern:'plain',gloves:'#f2f2f2'},
   {shirt:'#79cf5a',shade:'#58a83e',trim:'#14231a',shorts:'#14231a',socks:'#79cf5a',band:'#14231a',number:'#14231a',outline:'#79cf5a',pattern:'plain',gloves:'#ff7a2f'}
 ];
+const OFFICIAL={shirt:'#ffde31',shade:'#dcac20',trim:'#191b23',shorts:'#171923',socks:'#171923',band:'#ffe837',pattern:'official'};
 const SKIN_TONES=['#f0c7a6','#e1ad86','#c88c63','#a96c46','#8b5536','#613c25','#d9a27a'];
 const HAIR_COLORS=['#1b1512','#2e211a','#4a3324','#6b4a2f','#a8794a','#d9b77a','#3a2a22'];
 const HAIR_STYLES=['crop','top','buzz','curly','crop','long','bald','top'];
@@ -28,7 +29,7 @@ const pick=(list,n,s)=>list[Math.floor(hash(n,s)*list.length)%list.length];
 export function playerLook(player){
   const id=player.id??0,team=player.team??0,keeper=player.n===1;
   return {
-    kit:keeper?KEEPER_KITS[team]:TEAM_KITS[team],keeper,number:player.n??id%11+1,
+    kit:player.role==='REF'?OFFICIAL:keeper?KEEPER_KITS[team]:TEAM_KITS[team],keeper,number:player.n??id%11+1,
     name:SURNAMES[team%2][(player.n??1)-1]??'PLAYER',
     skin:pick(SKIN_TONES,id,1),hair:pick(HAIR_COLORS,id,2),style:pick(HAIR_STYLES,id,3),boots:pick(BOOT_COLORS,id,4),
     build:.97+hash(id,5)*.07
@@ -196,6 +197,10 @@ function paintAtlas(look,make){
   ctx.fillStyle=kit.shade;ctx.fillRect(sx+sw*.47,sy,sw*.06,sh);ctx.fillRect(sx,sy,sw*.03,sh);ctx.fillRect(sx+sw*.97,sy,sw*.03,sh); // side panels
   ctx.fillStyle=kit.trim;ctx.fillRect(sx,sy,sw,10);ctx.fillRect(sx,sy+sh-6,sw,6); // collar and hem
   ctx.fillStyle=kit.trim;ctx.beginPath();ctx.moveTo(sx+sw*.72,sy+10);ctx.lineTo(sx+sw*.75,sy+30);ctx.lineTo(sx+sw*.78,sy+10);ctx.fill(); // v-neck
+  if(kit===OFFICIAL){
+    ctx.fillStyle=kit.trim;
+    for(const u of [.67,.83])ctx.fillRect(sx+sw*u-11,sy+58,22,4);
+  }else{
   // Original crest: a small shield with the team initial.
   const cx=sx+sw*.69,cy=sy+62;ctx.fillStyle=kit.trim;ctx.beginPath();ctx.moveTo(cx-9,cy-11);ctx.lineTo(cx+9,cy-11);ctx.lineTo(cx+9,cy+2);ctx.lineTo(cx,cy+12);ctx.lineTo(cx-9,cy+2);ctx.fill();
   ctx.fillStyle=kit.shirt;ctx.font='bold 13px Arial, sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(look.kit===TEAM_KITS[1]||look.kit===KEEPER_KITS[1]?'S':'C',cx,cy);
@@ -204,6 +209,7 @@ function paintAtlas(look,make){
   write(number,sx+sw*.81,sy+66,30);                              // front number
   write(look.name,sx+sw*.25,sy+40,22,.82);                       // name across the shoulders
   write(number,sx+sw*.25,sy+118,96,.9);                          // big back number
+  }
   ctx.restore();
   // Sleeves with cuff trim, shorts with a side stripe and number, socks with bands.
   fillRegion(ctx,'sleeve',kit.shirt);{const [x,y,w,h]=REGION.sleeve;ctx.fillStyle=kit.trim;ctx.fillRect(x-2,y-2,w+4,10);if(kit.pattern==='pinstripe'){ctx.fillStyle=shade(kit.shirt,-.07);for(let i=x;i<x+w;i+=18)ctx.fillRect(i,y+7,4,h-7);}}
@@ -278,11 +284,15 @@ export function createPlayerModel(player){
   const limbs=[-1,1].map(side=>{const s=side>0?'L':'R';return {side,arm:named['upperArm'+s],elbow:named['forearm'+s],hand:named['hand'+s],leg:named['thigh'+s],knee:named['shin'+s],foot:named['foot'+s]};});
   root.userData={mesh,bones:named,rig:named.rig,body:named.spine,head:named.head,shadow,limbs,look,initialized:false,jerseyNumber:player.n,
     gaitPhase:player.id*2.39996,moveBlend:0,lastSpeed:0,lastMotion:null,motionDuration:0};
+  if(player.role==='REF'){
+    const card=new THREE.Mesh(new THREE.BoxGeometry(.105,.155,.014),new THREE.MeshBasicMaterial({color:0xffdd00,toneMapped:false}));
+    card.position.y=-.16;card.visible=false;named.handL.add(card);root.userData.card=card;
+  }
   return root;
 }
 
 // ---------- animation ----------
-const MOTION_DURATIONS={kick:.32,lob:.38,tackle:.4,block:.34,header:.42,dive:.5,touch:.38};
+const MOTION_DURATIONS={kick:.32,lob:.38,tackle:.4,slide:.52,feint:.34,throwin:.5,throwRelease:.34,block:.34,header:.42,dive:.5,touch:.38};
 const _axis=new THREE.Vector3();
 const ease=t=>t<=0?0:t>=1?1:t*t*(3-2*t);
 // Kicking leg: back-swing, strike, follow-through (negative = forward).
@@ -292,17 +302,21 @@ function kickCurve(p,back,through){
   return lerp(-through,0,ease((p-.55)/.45));
 }
 export function updatePlayerModel(model,player,now,dt=1/60,interpolate=false,prediction=0){
+  model.visible=!player.sentOff;
+  if(!model.visible)return;
   const u=model.userData,b=u.bones;
   const x=(THREE.MathUtils.clamp(player.x+player.vx*prediction,9,W-9)-W/2)*SCALE,z=(THREE.MathUtils.clamp(player.y+player.vy*prediction,9,H-9)-H/2)*SCALE;
   const follow=interpolate?1-Math.exp(-22*dt):1;
   const fresh=!u.initialized||Math.hypot(model.position.x-x,model.position.z-z)>12;
   if(fresh){model.position.set(x,0,z);u.initialized=true;model.rotation.y=Math.atan2(player.fx,player.fy);}
   else{model.position.x+=(x-model.position.x)*follow;model.position.z+=(z-model.position.z)*follow;}
-  const direction=Math.atan2(player.fx,player.fy),delta=direction-model.rotation.y;
+  const direction=player.signalTime>0?Math.PI/2*player.point:Math.atan2(player.fx,player.fy),delta=direction-model.rotation.y;
   const turn=Math.atan2(Math.sin(delta),Math.cos(delta));model.rotation.y+=turn*(1-Math.exp(-14*dt));
   const speed=Math.hypot(player.vx,player.vy),targetStride=Math.min(speed/72,1.22);
   u.moveBlend+=(targetStride-u.moveBlend)*(1-Math.exp(-10*dt));
-  u.gaitPhase+=speed/(30+player.id%5)*Math.PI*2*dt;
+  // Shorter steps at walking speed, longer steps when sprinting.
+  const cycle=15+Math.min(1,speed/85)*(21+player.id%4);
+  u.gaitPhase+=speed/cycle*Math.PI*2*dt;
   const phase=u.gaitPhase,stride=u.moveBlend,sprint=Math.max(0,stride-.75)/.47;
   const acceleration=(speed-u.lastSpeed)/Math.max(dt,1/240);u.lastSpeed=speed;
   for(const bone of Object.values(b))bone.rotation.set(0,0,0);
@@ -316,7 +330,21 @@ export function updatePlayerModel(model,player,now,dt=1/60,interpolate=false,pre
   b.spine.rotation.x=lean;b.spine.rotation.y=-Math.sin(phase)*.1*stride+THREE.MathUtils.clamp(turn,-.5,.5)*.25*stride;b.spine.rotation.z=-b.hips.rotation.z*.6;
   b.chest.rotation.y=-Math.sin(phase)*.07*stride;b.chest.rotation.x=Math.sin(idle*1.9)*.012*still;
   b.neck.rotation.x=-lean*.55;b.head.rotation.x=-lean*.3;b.head.rotation.y=Math.sin(idle*.37)*.18*still;
-  const mt=player.motionTime||0,motionType=player.motion;
+  const brace=player.duel?1:0;
+  u.brace=lerp(u.brace||0,brace,1-Math.exp(-14*dt));
+  const lateral=(player.vx*Math.cos(model.rotation.y)-player.vy*Math.sin(model.rotation.y))/72;
+  b.hips.position.y-=.09*u.brace;
+  b.spine.rotation.z-=THREE.MathUtils.clamp(turn*.26+lateral*.16,-.32,.32)*stride;
+  b.spine.rotation.x+=.13*u.brace;
+  b.head.rotation.y+=THREE.MathUtils.clamp(turn*.55,-.6,.6);
+  if(u.card)u.card.material.color.setHex(player.red?0xff2828:0xffdd00);
+  if(u.card)u.card.visible=!!player.card&&player.signalTime>0;
+  const windUp=player.charge||0;
+  if(windUp){
+    b.hips.rotation.y-=.4*windUp;b.chest.rotation.y+=.25*windUp;
+    b.spine.rotation.x-=.17*windUp;
+  }
+  const mt=player.motion==='throwin'?.25:player.motionTime||0,motionType=player.motion;
   if(mt>0){
     const base=MOTION_DURATIONS[motionType]||.38;
     if(motionType!==u.lastMotion||mt>u.motionDuration)u.motionDuration=Math.max(base,mt);
@@ -331,6 +359,18 @@ export function updatePlayerModel(model,player,now,dt=1/60,interpolate=false,pre
     b.spine.rotation.x-=(motionType==='lob'?.2:.1)*motion;b.hips.rotation.y+=.25*motion;b.chest.rotation.y-=.2*motion;
   }else if(motion>0&&motionType==='tackle'){
     b.hips.position.y-=.16*motion;b.spine.rotation.x+=.22*motion;
+  }else if(motion>0&&motionType==='slide'){
+    u.rig.position.y+=.04*motion;
+    u.rig.quaternion.setFromAxisAngle(_axis.set(1,0,0),-1.12*motion);
+    u.shadow.scale.set(1.25,1.55,1);
+    b.spine.rotation.x+=.35*motion;b.neck.rotation.x+=.45*motion;
+  }else if(motion>0&&motionType==='feint'){
+    const drop=Math.sin(progress*Math.PI*2);
+    b.hips.position.y-=.1*motion;b.spine.rotation.z+=drop*.36;b.hips.rotation.y+=drop*.3;
+  }else if(motion>0&&motionType==='throwin'){
+    b.spine.rotation.x-=.22;b.neck.rotation.x+=.12;
+  }else if(motion>0&&motionType==='throwRelease'){
+    b.spine.rotation.x+=.38*motion;b.neck.rotation.x-=.2*motion;
   }else if(motion>0&&motionType==='dive'){
     const diveDir=player.diveDir<0?-1:1,cos=Math.cos(model.rotation.y),sin=Math.sin(model.rotation.y),dx=-diveDir*sin,dz=diveDir*cos;
     u.rig.quaternion.setFromAxisAngle(_axis.set(dz,0,-dx),1.32*motion);
@@ -347,6 +387,40 @@ export function updatePlayerModel(model,player,now,dt=1/60,interpolate=false,pre
     leg.rotation.z=side*.02*still;
     arm.rotation.x=-swing*(.48+.2*sprint)*stride;arm.rotation.z=side*(.1+.03*stride);arm.rotation.y=-side*.08*stride;
     elbow.rotation.x=-.18-(.55+.5*sprint)*stride*(.6+.4*Math.max(0,swing));hand.rotation.x=-.1;
+    // Pull the planted foot backwards relative to the pelvis, then lift the
+    // heel for recovery. Solve hip and knee angles using the bind bone lengths.
+    if(stride>.0001){
+      const forward=(player.vx*Math.sin(model.rotation.y)+player.vy*Math.cos(model.rotation.y))/(speed||1);
+      const support=Math.cos(phase+offset),lift=Math.max(0,-support);
+      // Convert the cycle from pitch units to metres. At mid-stance
+      // the ankle moves back at roughly the body's forward speed.
+      const step=Math.min(1,stride),reach=-Math.tanh(1.55*swing)*cycle*.0102*forward;
+      const drop=.84-.065*step-.085*u.brace-lift*lift*(.2+.16*sprint)*step;
+      const kneeAngle=Math.acos(THREE.MathUtils.clamp((drop*drop+reach*reach-.43**2-.41**2)/(2*.43*.41),-1,1));
+      const thigh=-Math.atan2(reach,drop)-Math.atan2(.41*Math.sin(kneeAngle),.43+.41*Math.cos(kneeAngle));
+      const blend=Math.min(1,stride*3);
+      leg.rotation.x=lerp(leg.rotation.x,thigh,blend);
+      knee.rotation.x=lerp(knee.rotation.x,kneeAngle,blend);
+      foot.rotation.x=-(leg.rotation.x+knee.rotation.x)+lift*.55*step;
+      leg.rotation.z+=lateral*swing*.42;
+    }
+    if(u.brace){
+      arm.rotation.z+=side*.58*u.brace;elbow.rotation.x-=.38*u.brace;
+      leg.rotation.z+=side*.16*u.brace;
+      const crouch=still*u.brace;
+      leg.rotation.x-=.37*crouch;knee.rotation.x+=.78*crouch;foot.rotation.x-=.41*crouch;
+    }
+    if(windUp){
+      arm.rotation.z+=side*.7*windUp;
+      if(side===1){
+        leg.rotation.x=lerp(leg.rotation.x,.38,windUp);
+        knee.rotation.x=lerp(knee.rotation.x,1.18,windUp);
+        foot.rotation.x=.24*windUp;
+      }
+    }
+    if(player.signalTime>0&&side===1){
+      arm.rotation.z=player.card?3:.18;arm.rotation.x=player.card?0:-1.58;elbow.rotation.x=0;
+    }
     if(keeperReady){leg.rotation.x-=.38*keeperReady;knee.rotation.x+=.62*keeperReady;foot.rotation.x-=.24*keeperReady;leg.rotation.z+=side*.12*keeperReady;arm.rotation.x-=.55*keeperReady;elbow.rotation.x-=.5*keeperReady;arm.rotation.z+=side*.25*keeperReady;}
     if(motion>0){
       if(motionType==='block'){
@@ -370,6 +444,17 @@ export function updatePlayerModel(model,player,now,dt=1/60,interpolate=false,pre
         if(side===1){leg.rotation.x=-1.05*motion+leg.rotation.x*(1-motion);knee.rotation.x=.12*motion;foot.rotation.x=.3*motion;}
         else{knee.rotation.x+=.75*motion;leg.rotation.x+=.35*motion;}
         arm.rotation.z+=side*.45*motion;
+      }else if(motionType==='slide'){
+        if(side===1){leg.rotation.x=-.35*motion;knee.rotation.x=.08*motion;foot.rotation.x=.35*motion;}
+        else{leg.rotation.x=.22*motion;knee.rotation.x=1.25*motion;}
+        arm.rotation.z+=side*.65*motion;arm.rotation.x+=.25*motion;
+      }else if(motionType==='throwin'){
+        arm.rotation.x=-2.75;arm.rotation.z=side*.18;elbow.rotation.x=-.72;
+        leg.rotation.x=side>0?-.16:.16;knee.rotation.x=.14;
+      }else if(motionType==='throwRelease'){
+        arm.rotation.x=lerp(-2.75,-.95,ease(progress));arm.rotation.z=side*.15;elbow.rotation.x=lerp(-.72,-.12,ease(progress));
+      }else if(motionType==='feint'){
+        arm.rotation.z+=side*.5*motion;knee.rotation.x+=.32*motion;
       }else if(side===1){
         leg.rotation.x-=motion*(motionType==='touch'?.42:.52);knee.rotation.x+=motion*.28;foot.rotation.x-=motion*.18;
       }

@@ -66,7 +66,7 @@ test('a tackle through the back of the carrier is a foul and a free kick',()=>{
   const g=playable();clear(g,[9,20]);const owner=carrier(g,9,400,340);
   const defender=Object.assign(g.players[20],{x:388,y:340,fx:1,fy:0,vx:50,vy:0,cool:0,tackleCool:0});g.selected[1]=20;
   assert.equal(action(g,1,'tackle'),true);
-  assert.equal(g.phase,'restart');assert.equal(g.ball.owner,owner.id);assert.match(g.message,/FOUL|YELLOW/);
+  assert.equal(g.phase,'setpiece');assert.equal(g.setPiece.kind,'freekick');assert.equal(g.ball.owner,owner.id);assert.match(g.message,/FOUL|YELLOW|RED/);
   assert.ok(g.events.some(e=>e.type==='whistle'&&e.kind==='foul'));
   for(const p of g.players)if(p.team===1)assert.ok(Math.hypot(p.x-g.ball.x,p.y-g.ball.y)>=85||p.id===defender.id&&false);
 });
@@ -75,9 +75,9 @@ test('a foul in the area gives a penalty that the kicker can take',()=>{
   const g=playable();clear(g,[10,20,11]);const owner=carrier(g,10,W-120,350);
   Object.assign(g.players[20],{x:W-132,y:350,fx:1,fy:0,vx:60,vy:0,cool:0,tackleCool:0});g.selected[1]=20;
   action(g,1,'tackle');
-  assert.equal(g.phase,'penalty');assert.equal(g.message,'PENALTY');assert.equal(g.ball.owner,owner.id);assert.equal(g.ball.x,W-110);
+  assert.equal(g.phase,'setpiece');assert.equal(g.setPiece.kind,'penalty');assert.match(g.message,/PENALTY/);assert.equal(g.players[g.ball.owner].team,0);assert.equal(g.ball.x,W-110);
   assert.equal(action(g,0,'shoot',1,-1,.7),false,'kicker waits for the whistle');
-  run(g,50);assert.equal(action(g,0,'shoot',1,-1,.7),true);assert.equal(g.phase,'playing');
+  run(g,20);assert.equal(action(g,0,'shoot',1,-1,.7),true);assert.equal(g.phase,'playing');
   for(let i=0;i<60&&g.phase==='playing';i++)step(g);
   assert.ok(g.score[0]===1||/SAVE|POST|BAR|WIDE|OVER|GOAL KICK|CORNER/.test(g.message),g.message);
 });
@@ -85,7 +85,7 @@ test('a foul in the area gives a penalty that the kicker can take',()=>{
 test('a computer penalty taker shoots on its own',()=>{
   const g=playable();g.bot=[true,false];clear(g,[10,20,11]);carrier(g,10,W-120,350);
   Object.assign(g.players[20],{x:W-132,y:350,fx:1,fy:0,vx:60,vy:0,cool:0,tackleCool:0});g.selected[1]=20;action(g,1,'tackle');
-  assert.equal(g.phase,'penalty');run(g,120);assert.notEqual(g.phase,'penalty');
+  assert.equal(g.phase,'setpiece');assert.equal(g.setPiece.kind,'penalty');run(g,120);assert.notEqual(g.phase,'setpiece');
 });
 
 test('a goalkeeper dives at a shot heading for the corner',()=>{
@@ -115,4 +115,143 @@ test('old snapshots without heights still simulate',()=>{
 test('CPU difficulty changes how the computer plays, deterministically',()=>{
   const sim=difficulty=>{const g=createGame({difficulty});g.bot=[false,true];g.phase='playing';run(g,900);return JSON.stringify(g.players.map(p=>[Math.round(p.x),Math.round(p.y)]));};
   assert.equal(sim('hard'),sim('hard'));assert.notEqual(sim('easy'),sim('hard'));
+});
+
+test('free travel and turf impact agree between the 30 and 60 Hz clocks',()=>{
+  function flight(rate){
+    const g=playable();
+    g.ball={x:350,y:340,z:14,vx:131,vy:15,vz:23,spin:.12,lock:10,owner:null,last:0};
+    for(let n=0;n<rate*2;n++)step(g,[{},{}],1/rate);
+    return g.ball;
+  }
+  const a=flight(30),b=flight(60);
+  for(const key of ['x','y','vx','vy','z','vz'])assert.ok(Math.abs(a[key]-b[key])<.01,key);
+  assert.equal(a.z,0);
+  const g=playable();
+  g.ball={x:400,y:200,z:0,vx:8,vy:0,vz:0,owner:null,lock:10,last:0};
+  run(g,30);assert.equal(g.ball.vx,0);assert.ok(g.ball.x>400&&g.ball.x<404);
+});
+
+test('a placed shot bends and a driven shot stays straight from the boot',()=>{
+  for(const team of [0,1]){
+    const g=playable();clear(g);
+    carrier(g,team*11+9,team?320:W-320,340);
+    const start=g.ball.x,drive=structuredClone(g);
+    action(g,team,'shoot',0,1,.65);action(drive,team,'shoot',0,1,1);
+    assert.equal(g.ball.x,start);assert.equal(Math.abs(drive.ball.spin),0);
+    const slope=Math.abs(g.ball.vy/g.ball.vx);run(g,9);
+    assert.ok(Math.abs(g.ball.vy/g.ball.vx)>slope);
+  }
+});
+
+test('a diagonal shot is judged at the line even if it finishes the tick wide',()=>{
+  const g=playable();
+  g.ball={x:W-1,y:H/2+31,z:6,vx:300,vy:230,vz:0,owner:null,lock:1,last:0,shot:true};
+  step(g);assert.deepEqual(g.score,[1,0]);
+  assert.ok(g.events.find(e=>e.type==='goal').y<H/2+36);
+});
+
+test('a late pass command is released on contact and cancelled on interception',()=>{
+  const g=playable();clear(g,[9,10,20]);
+  carrier(g,9,410,340);Object.assign(g.players[10],{x:600,y:340});
+  Object.assign(g.players[20],{x:820,y:100});
+  g.ball={x:560,y:340,z:0,vx:170,vy:0,vz:0,lock:0,owner:null,last:0};
+  g.pass={team:0,from:9,to:10,x:600,y:340,time:1};
+  assert.ok(action(g,0,'pass',-1,0));
+  assert.equal(g.selected[0],9);
+  const intercepted=structuredClone(g);
+  Object.assign(intercepted.players[20],{x:568,y:340});
+  step(intercepted);assert.equal(intercepted.ball.owner,20);
+  assert.equal(intercepted.pass,null);assert.equal(intercepted.players[20].buffer,null);
+  run(g,9);assert.equal(g.selected[0],9);assert.equal(g.pass?.to,9);assert.equal(g.pass?.from,10);assert.ok(g.ball.vx<0);
+});
+
+test('a defender can jockey backwards while a carrier keeps the ball shielded',()=>{
+  const g=playable();clear(g,[9,20]);
+  const owner=carrier(g,9,400,340),marker=g.players[20];
+  Object.assign(marker,{x:435,y:340,fx:-1,fy:0});
+  run(g,15,[{duel:true},{duel:true,x:1}]);
+  assert.ok(marker.vx>0&&marker.fx<-.9);
+  assert.ok(owner.fx<-.8&&g.ball.x<owner.x);
+  assert.equal(g.ball.owner,9);
+});
+
+test('a standing tackle connects during extension and cannot take a second swing',()=>{
+  const g=playable();clear(g,[9,20]);carrier(g,9,400,340);
+  const p=Object.assign(g.players[20],{x:430,y:340,fx:-1,fy:0,vx:-65});
+  action(g,1,'tackle');assert.equal(g.ball.owner,9);
+  run(g,4,[{x:1},{x:-1}]);assert.equal(g.ball.owner,null);
+  assert.equal(action(g,1,'tackle'),false);assert.ok(p.tackleCool>0);
+  assert.equal(g.events.filter(e=>e.type==='tackle').length,1);
+});
+
+test('referee patrols outside the roster and signals a reckless foul',()=>{
+  const g=playable(),x=g.referee.x;run(g,10);assert.notEqual(g.referee.x,x);
+  carrier(g,9,410,340);Object.assign(g.players[20],{x:398,y:340,vx:55,fx:1,fy:0});
+  action(g,1,'tackle');assert.equal(g.referee.card,true);assert.equal(g.referee.point,1);
+  assert.equal(g.players.length,22);run(g,52);assert.equal(g.referee.signalTime,0);
+});
+
+test('a keeper parries back into play and cannot gather during recovery',()=>{
+  const g=playable();clear(g);
+  Object.assign(g.players[11],{x:W-25,y:340});
+  g.ball={x:W-40,y:340,z:6,vx:290,vy:0,vz:0,owner:null,lock:0,last:0,shot:true};
+  step(g);assert.ok(g.ball.vx<0);assert.equal(g.ball.owner,null);
+  run(g,6);assert.equal(g.ball.owner,null);
+});
+
+test('a direct throw-in can find a teammate beyond the second-last defender',()=>{
+  const g=playable();clear(g,[9,10,12,13]);
+  Object.assign(g.players[9],{x:650,y:24});
+  Object.assign(g.players[10],{x:810,y:80});
+  Object.assign(g.players[12],{x:730,y:220});
+  Object.assign(g.players[13],{x:725,y:400});
+  g.ball={x:650,y:1,z:0,vx:0,vy:-150,vz:0,owner:null,lock:1,last:1};
+  step(g);assert.equal(g.message,'THROW IN');run(g,25);
+  assert.ok(action(g,0,'pass',1,.32));assert.ok(g.pass);
+  assert.ok(!g.ball.offside?.length);
+});
+
+test('a reckless slide dismisses the offender and the referee shows red',()=>{
+  const g=playable();clear(g,[9,20]);carrier(g,9,420,330);
+  const defender=Object.assign(g.players[20],{x:405,y:330,fx:1,fy:0});
+  assert.ok(action(g,1,'slide',1,0));
+  assert.equal(g.setPiece.kind,'freekick');assert.equal(g.referee.red,true);
+  assert.equal(g.stats.reds[1],1);assert.equal(defender.sentOff,true);
+  assert.notEqual(g.selected[1],20);
+  run(g,16);assert.ok(action(g,0,'pass',-1,0));
+  const x=defender.x;run(g,10);assert.equal(defender.x,x);
+  assert.notEqual(g.ball.owner,20);
+});
+
+test('a charged pass prefers a longer option in the same lane',()=>{
+  const g=playable();clear(g,[9,6,10,12]);carrier(g,9,400,340);
+  Object.assign(g.players[12],{x:950,y:480});
+  Object.assign(g.players[6],{x:500,y:340});
+  Object.assign(g.players[10],{x:690,y:340});
+  const long=structuredClone(g);
+  action(g,0,'pass',1,0,.18);action(long,0,'pass',1,0,1);
+  assert.equal(g.selected[0],6);assert.equal(long.selected[0],10);
+  assert.ok(long.ball.vx>g.ball.vx);
+});
+
+test('feints have a cooldown and finesse shots carry more spin',()=>{
+  const g=playable(),drive=structuredClone(g),curl=structuredClone(g);
+  assert.ok(action(g,0,'skill',0,1));assert.equal(g.players[9].motion,'feint');
+  assert.equal(action(g,0,'skill',1,0),false);
+  action(drive,0,'shoot',1,1,.65);action(curl,0,'shoot',1,1,.65,true);
+  assert.ok(Math.abs(curl.ball.spin)>Math.abs(drive.ball.spin));
+  assert.equal(curl.stats.shots[0],1);
+});
+
+test('only the attacking team can aim and release a corner after setup',()=>{
+  const g=playable();
+  g.ball={x:W-1,y:50,z:0,vx:140,vy:0,vz:0,owner:null,lock:1,last:1};
+  step(g);assert.equal(g.setPiece.kind,'corner');
+  assert.equal(action(g,0,'lob'),false);
+  const start=g.setPiece.targetY;run(g,16,[{y:1},{}]);
+  assert.ok(g.setPiece.targetY>start);
+  assert.equal(action(g,1,'lob'),false);assert.ok(action(g,0,'lob'));
+  assert.ok(g.pass.cross&&g.ball.vz>0);assert.equal(g.selected[0],g.pass.to);
+  assert.equal(g.phase,'playing');
 });

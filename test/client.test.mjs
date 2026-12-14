@@ -3,15 +3,21 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 
-async function boot(saved){
- const html=await readFile(new URL('../public/index.html',import.meta.url),'utf8'),elements=new Map(),events={};
+async function boot(saved,offline=false){
+ const html=await readFile(new URL(offline?'../touchline-duel-demo.html':'../public/index.html',import.meta.url),'utf8'),elements=new Map(),events={};
  const noop=()=>{};const ctx=new Proxy({}, {get:(o,k)=>o[k]??noop,set:(o,k,v)=>(o[k]=v,true)});
- function element(id){if(!elements.has(id))elements.set(id,{id,hidden:false,value:'',textContent:'',innerHTML:'',style:{},dataset:{},classList:{toggle:noop},matches:()=>false,querySelector:()=>({disabled:false}),showModal(){this.open=true;},close(){this.open=false;},getContext:()=>ctx});return elements.get(id);}
+ function element(id){if(!elements.has(id))elements.set(id,{id,hidden:false,value:'',textContent:'',innerHTML:'',style:{},dataset:{},setPointerCapture:noop,classList:{toggle:noop},matches:()=>false,querySelector:()=>({disabled:false}),showModal(){this.open=true;},close(){this.open=false;},getContext:()=>ctx});return elements.get(id);}
  for(const match of html.matchAll(/id="([^"]+)"/g))element(match[1]);
  const buttons=[...html.matchAll(/data-action="([^"]+)"/g)].map(([,kind])=>({dataset:{action:kind},setPointerCapture:noop})),pad={id:'Test Standard Gamepad',index:0,mapping:'standard',axes:[0,0],buttons:Array.from({length:16},()=>({pressed:false}))};let tick;
  const storage=new Map(saved?[['touchline-cpu',JSON.stringify(saved)]]:[]);
  const sandbox={localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},console,URL,URLSearchParams,Math,JSON,Number,String,Map,Set,performance:{now:()=>1500},location:{href:'file:///touchline-duel-demo.html',protocol:'file:',search:''},sessionStorage:{getItem:()=>null,removeItem:noop},navigator:{getGamepads:()=>[pad]},window:{scrollTo:noop},setTimeout:noop,setInterval:noop,requestAnimationFrame:f=>tick=f,addEventListener:(name,fn)=>events[name]=fn,document:{getElementById:id=>{assert.ok(elements.has(id),`missing #${id}`);return element(id);},querySelector:()=>element('brand'),querySelectorAll:()=>buttons,addEventListener:noop}};
- const context=vm.createContext(sandbox);let engine=await readFile(new URL('../public/engine.js',import.meta.url),'utf8'),client=await readFile(new URL('../public/client.js',import.meta.url),'utf8');vm.runInContext(engine.replace(/export /g,'')+'\n'+client.replace(/^import [^\r\n]+\r?\n/,''),context);
+ const context=vm.createContext(sandbox);
+ if(offline){
+   const code=html.split('<script>')[1].split('</script>')[0];
+   vm.runInContext(code,context);
+ }else{
+ let engine=await readFile(new URL('../public/engine.js',import.meta.url),'utf8'),client=await readFile(new URL('../public/client.js',import.meta.url),'utf8');vm.runInContext(engine.replace(/export /g,'')+'\n'+client.replace(/^import [^\r\n]+\r?\n/,''),context);
+ }
  return {tick:now=>tick(now),element,buttons,pad,events,context,storage,ctx,run:s=>vm.runInContext(s,context)};
 }
 const submit={preventDefault(){}};
@@ -20,8 +26,8 @@ test('client boots, starts a CPU match, responds to movement and passing, and re
  tick(0);await element('view3dButton').onclick();assert.equal(element('pitch').hidden,false);assert.match(element('viewHint').textContent,/keep playing in 2D/);element('practiceButton').onclick();element('cpuForm').onsubmit(submit);for(let i=1;i<78;i++)tick(i*17);assert.equal(element('lobby').hidden,true);assert.match(element('status').textContent,/PLAY VS CPU/);
  assert.match(element('controllerStatus').textContent,/Test Standard Gamepad/);const selected=vm.runInContext('game.selected[0]',context),before=vm.runInContext('game.players[game.selected[0]].x',context);
  pad.axes[0]=1;for(let i=78;i<88;i++)tick(i*17);pad.axes[0]=0;tick(88*17);assert.ok(vm.runInContext('game.players[game.selected[0]].x',context)>before);
- pad.buttons[0].pressed=true;tick(89*17);pad.buttons[0].pressed=false;tick(90*17);assert.equal(vm.runInContext('game.selected[0]',context),selected);assert.equal(vm.runInContext('game.ball.owner',context),null);
- for(let i=91;i<220&&vm.runInContext('game.ball.owner===null',context);i++)tick(i*17);assert.equal(vm.runInContext('game.selected[0]===game.ball.owner',context),true);assert.notEqual(vm.runInContext('game.selected[0]',context),selected);assert.match(element('playerLabel').innerHTML,/CORAL/);
+ pad.buttons[0].pressed=true;tick(89*17);pad.buttons[0].pressed=false;tick(90*17);assert.notEqual(vm.runInContext('game.selected[0]',context),selected);assert.equal(vm.runInContext('game.ball.owner',context),null);
+ for(let i=91;i<220&&vm.runInContext('game.ball.owner===null',context);i++)tick(i*17);assert.notEqual(vm.runInContext('game.ball.owner',context),null);assert.notEqual(vm.runInContext('game.selected[0]',context),selected);assert.match(element('playerLabel').innerHTML,/CORAL/);
  element('leaveButton').onclick();assert.equal(element('lobby').hidden,false);assert.equal(element('status').textContent,'READY TO PLAY');
 });
 test('CPU setup validates saved options and uses the chosen seconds and difficulty again on rematch',async()=>{
@@ -41,7 +47,7 @@ test('keyboard I, gamepad RB rising edge and touch Cross all send lob',async()=>
  const key={key:'I',target:{matches:()=>false},repeat:false,preventDefault(){}};
  events.keydown(key);events.keydown({...key,repeat:true});events.keyup(key);
  pad.buttons[5].pressed=true;tick(10);tick(20);pad.buttons[5].pressed=false;tick(30);
- buttons.find(b=>b.dataset.action==='lob').onpointerdown({...submit,pointerId:1});
+ const lobBtn=buttons.find(b=>b.dataset.action==='lob');lobBtn.onpointerdown({...submit,pointerId:1});lobBtn.onpointerup({...submit,pointerId:1});
  assert.equal(run('calls.join(",")'),'lob,lob,lob');
 });
 test('score bug uses match duration and the broadcast banner consumes fresh moments once',async()=>{
@@ -67,4 +73,33 @@ test('2D ball rises and grows while its shadow stays on the turf',async()=>{
  run('draw(0)');const [shadow,ground]=arcs.slice(-3);arcs.length=0;
  run('game.ball.z=30;draw(1)');const [nextShadow,air]=arcs.slice(-3);
  assert.deepEqual(nextShadow,shadow);assert.equal(air[0],ground[0]);assert.equal(air[1],ground[1]-15);assert.ok(air[2]>ground[2]);
+});
+
+test('keyboard, trigger and touch can hold and release close control',async()=>{
+  const {run,events,pad,tick,element}=await boot();
+  const key={key:'c',target:{matches:()=>false},repeat:false,preventDefault(){}};
+  events.keydown(key);assert.equal(run('readInput().duel'),true);
+  events.keyup(key);assert.equal(run('readInput().duel'),false);
+  pad.buttons[6].pressed=true;tick(17);assert.equal(run('readInput().duel'),true);
+  pad.buttons[6].pressed=false;tick(34);assert.equal(run('readInput().duel'),false);
+  const button=element('duelTouch');
+  button.onpointerdown({...submit,target:button,pointerId:3});assert.equal(run('readInput().duel'),true);
+  button.onpointercancel();assert.equal(run('readInput().duel'),false);
+});
+
+test('self-contained demo starts a match without network or WebGL',async()=>{
+  const {element,tick}=await boot(null,true);
+  element('practiceButton').onclick();element('cpuForm').onsubmit(submit);
+  for(let i=0;i<160;i++)tick(i*17);
+  assert.equal(element('lobby').hidden,true);
+  assert.equal(element('clock').textContent,'02:59');
+  assert.equal(element('pitch').hidden,false);
+});
+
+test('red card events and the match totals agree on the scoreboard',async()=>{
+  const {run,element}=await boot();element('practiceButton').onclick();element('cpuForm').onsubmit(submit);
+  run("game.events.push({seq:1,type:'card',color:'second-yellow',team:1,number:7});game.stats.reds[1]=1;presentMatch(true);draw(100)");
+  assert.match(element('moment').textContent,/RED CARD.*#7/);
+  assert.equal(element('moment').dataset.card,'red');
+  assert.ok(element('redB').textContent);assert.equal(element('redA').textContent,'');
 });

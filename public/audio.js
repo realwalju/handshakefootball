@@ -54,9 +54,15 @@ export function createMatchAudio(){
     switch(e.type){
       case 'whistle':
         if(e.kind==='full'){whistle(t,.24);whistle(t+.34,.24);whistle(t+.69,.78);}
+        else if(e.kind==='penalty'){whistle(t,.52);wash(t+.08,680,1.25,.52,.18);}
         else whistle(t,.28);
         break;
-      case 'card': whistle(t,.43);break;
+      case 'card':{
+        const sentOff=e.color==='red'||e.color==='second-yellow';
+        whistle(t,sentOff?.58:.43);
+        wash(t+.05,580,sentOff?1.4:.95,sentOff?.55:.36,.15);
+        break;
+      }
       case 'kick':{
         const power=Math.max(0,Math.min(1,e.power??.5));
         tone(t,106+48*power,43,.12+.08*power,.15+.31*power);
@@ -66,7 +72,11 @@ export function createMatchAudio(){
       case 'header': tone(t,175,76,.115,.2,'triangle');break;
       case 'tackle': wash(t,1050,.26,.32,.025);break;
       case 'goal': wash(t,2600,.18,.23);wash(t,840,2.3,.78,.35);break;
-      case 'save': case 'post': case 'miss':
+      case 'post':
+        tone(t,680,420,.36,.24,'triangle',.004);
+        tone(t,1020,760,.28,.14,'sine',.004);
+        wash(t,550,.85,.38,.12);break;
+      case 'save': case 'miss':
         wash(t,550,.87,.42,.13);tone(t,180,115,.64,.09,'triangle',.13);break;
     }
   }

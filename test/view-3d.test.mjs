@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import {createWorld,createPlayerModel,updatePlayerModel,updateBall,updateCrowd,fitWideCamera,followFrame,broadcastCameraPose,updateGoalNets,selectQuality,createQualityMonitor,updateQualityMonitor} from '../src/view-3d.js';
+import {createWorld,createPlayerModel,updatePlayerModel,updateBall,updateCrowd,fitWideCamera,followFrame,matchFrame,goalBall,sidelineCameraPose,broadcastCameraPose,updateGoalNets,selectQuality,createQualityMonitor,updateQualityMonitor} from '../src/view-3d.js';
 import {W,H} from '../public/engine.js';
 
 test('3D world has 22 articulated players, two goals and a grounded ball',()=>{
   const world=createWorld();assert.equal(world.players.size,22);
   assert.ok(world.scene.getObjectByName('goal-left'));assert.ok(world.scene.getObjectByName('goal-right'));
-  assert.equal(world.ball.name,'match-ball');assert.ok(world.ball.position.y>0);world.ball.geometry.computeBoundingSphere();assert.ok(world.ball.geometry.boundingSphere.radius<=.31);
+  assert.equal(world.ball.name,'match-ball');assert.ok(world.ball.position.y>0);world.ball.geometry.computeBoundingSphere();assert.ok(world.ball.geometry.boundingSphere.radius<=.156);
   for(const [id,model] of world.players){
     assert.equal(model.name,`player-${id}`);assert.equal(model.userData.jerseyNumber,id%11+1);
     assert.equal(model.userData.limbs.length,2);assert.ok(model.userData.limbs.every(limb=>limb.foot));const height=new THREE.Box3().setFromObject(model).max.y;assert.ok(height>1.8&&height<2.05);
@@ -44,21 +44,21 @@ test('ball mesh height follows ball.z while soft shadow shrinks and fades with h
   const world=createWorld();
   const baseBall={x:W/2,y:H/2,vx:0,vy:0,z:0};
   updateBall(world,baseBall);
-  assert.ok(Math.abs(world.ball.position.y-.31)<1e-6);
+  assert.ok(Math.abs(world.ball.position.y-.16)<1e-6);
   assert.equal(world.ballShadow.position.y,.06);
   const groundScale=world.ballShadow.scale.x,groundOpacity=world.ballShadow.material.opacity;
   updateBall(world,{x:W/2+50,y:H/2-30,vx:0,vy:0,z:20});
   assert.equal(world.ball.position.x,5);assert.equal(world.ball.position.z,-3);
-  assert.ok(Math.abs(world.ball.position.y-2.31)<1e-6);
+  assert.ok(Math.abs(world.ball.position.y-2.16)<1e-6);
   assert.equal(world.ballShadow.position.x,5);assert.equal(world.ballShadow.position.z,-3);assert.equal(world.ballShadow.position.y,.06);
   assert.ok(world.ballShadow.scale.x<groundScale);
   assert.ok(world.ballShadow.material.opacity<groundOpacity);
   const midScale=world.ballShadow.scale.x,midOpacity=world.ballShadow.material.opacity;
   updateBall(world,{x:W/2+50,y:H/2-30,vx:0,vy:0,z:50});
-  assert.ok(Math.abs(world.ball.position.y-5.31)<1e-6);
+  assert.ok(Math.abs(world.ball.position.y-5.16)<1e-6);
   assert.ok(world.ballShadow.scale.x<midScale&&world.ballShadow.material.opacity<midOpacity);
   updateBall(world,{x:W/2,y:H/2,vx:0,vy:0});
-  assert.ok(Math.abs(world.ball.position.y-.31)<1e-6);
+  assert.ok(Math.abs(world.ball.position.y-.16)<1e-6);
 });
 test('header, lob and dive motions animate poses cleanly without mutating player state',()=>{
   const player={id:1,n:1,team:0,x:W/2,y:H/2,fx:1,fy:0,vx:0,vy:0};
@@ -113,7 +113,7 @@ test('stadium builds cleanly with low draw calls, animated crowd and unobstructe
   assert.ok(goalY>baseY0+.05&&goalY<=baseY0+.25);
 
   world.scene.updateMatrixWorld(true);
-  const hudRoots=new Set([world.selected,world.opponent,world.receiver,world.energy,world.charge,world.aim,world.ball,world.ballShadow]);
+  const hudRoots=new Set([world.selected,world.opponent,world.receiver,world.switchRing,world.passLine,world.setPieceTarget,world.energy,world.charge,world.aim,world.ball,world.ballShadow]);
   let stadiumDrawCalls=0;const blockers=[];
   world.scene.traverse(obj=>{
     if(obj.name==='stadium-stands'||obj.name==='perimeter-boards'||obj.name==='floodlight-towers'||obj.name==='stadium-crowd'){
@@ -156,7 +156,7 @@ test('ball uses smooth PBR clearcoat material and rotates sensibly on the ground
   const startQuat=world.ball.quaternion.clone();
   updateBall(world,{x:W/2+2,y:H/2,vx:120,vy:0,z:0},1/60);
   const rollAngle=startQuat.angleTo(world.ball.quaternion);
-  const expectedAngle=(120*.1/60)/.3;
+  const expectedAngle=(120*.1/60)/.155;
   assert.ok(Math.abs(rollAngle-expectedAngle)<.05,`expected roll ~${expectedAngle}, got ${rollAngle}`);
   assert.ok(world.ball.quaternion.z<0,'rolling toward +X rotates top around -Z');
 
@@ -240,4 +240,34 @@ test('TV broadcast camera framing keeps ball and controlled player in view acros
       }
     }
   }
+});
+
+test('match framing stays close to a breakaway and the goal holds at the net',()=>{
+  const ball=new THREE.Vector3(50,1,20),trailing=new THREE.Vector3(-45,0,-24);
+  const frame=matchFrame(ball,trailing,1.6);
+  assert.ok(frame.distance<=51);assert.ok(frame.focus.distanceTo(ball)<7);
+  for(const team of [0,1]){
+    const event={team,y:353,z:13};
+    const hit=goalBall(event,2),settled=goalBall(event,.25);
+    assert.equal(hit.x,team?0:W);assert.equal(hit.z,13);
+    assert.ok(Math.abs(settled.x-hit.x)>20&&Math.abs(settled.x-hit.x)<28);
+    assert.equal(settled.y,353);assert.equal(settled.z,0);
+  }
+});
+
+test('an official raises the card and lowers it on the next play',()=>{
+  const ref={id:22,n:0,role:'REF',x:480,y:300,vx:0,vy:0,fx:1,fy:0,point:1,signalTime:1,card:true};
+  const model=createPlayerModel(ref);
+  updatePlayerModel(model,ref,0);
+  assert.ok(model.userData.card.visible);
+  assert.ok(model.userData.bones.upperArmL.rotation.z>2.8);
+  updatePlayerModel(model,{...ref,signalTime:0},2000);
+  assert.equal(model.userData.card.visible,false);
+});
+
+test('sideline lens is closer for dribbles and widens for aerial play',()=>{
+  const ball=new THREE.Vector3(),frame=matchFrame(ball,ball,1.7);
+  const pose=y=>sidelineCameraPose(frame,ball,1.7,y,new THREE.Vector3(),new THREE.Vector3());
+  assert.ok(pose(0).position.y<broadcastCameraPose(frame).position.y);
+  assert.ok(pose(5).position.z>pose(0).position.z);
 });

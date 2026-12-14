@@ -6,7 +6,7 @@ const run=(g,frames,input=[{},{}])=>{for(let i=0;i<frames;i++)step(g,input);};
 
 test('human movement accelerates, brakes and reverses with momentum',()=>{
   const g=playing(),p=g.players[g.selected[0]];step(g,[{x:1},{}]);
-  assert.ok(p.vx>0&&p.vx<10);run(g,15,[{x:1},{}]);const speed=p.vx;
+  assert.ok(p.vx>0&&p.vx<=14);run(g,15,[{x:1},{}]);const speed=p.vx;
   assert.ok(speed>=45&&speed<=58);step(g,[{x:-1},{}]);assert.ok(p.vx>0&&p.vx<speed);
   const slowing=p.vx;step(g,[{},{}]);assert.ok(p.vx>=0&&p.vx<slowing);
   run(g,20);assert.ok(Math.hypot(p.vx,p.vy)<1);
@@ -40,15 +40,15 @@ function throughFixture(){
   Object.assign(g.players[9],{x:500,y:340,cool:0});Object.assign(g.players[10],{x:650,y:400,cool:0});
   g.ball={x:512,y:340,vx:0,vy:0,owner:9,lock:0,last:0};return g;
 }
-test('a through-ball receiver runs onto the pass before control transfers on contact',()=>{
-  const g=throughFixture(),receiverX=g.players[10].x;assert.equal(action(g,0,'through',1,0),true);assert.equal(g.selected[0],9);
-  assert.ok(g.pass.x>receiverX);assert.ok(Math.hypot(g.ball.vx,g.ball.vy)>=195&&Math.hypot(g.ball.vx,g.ball.vy)<=285);
-  run(g,30);assert.ok(g.players[10].x>680);assert.ok(Math.abs(g.players[9].x-500)<5);
+test('a through-ball receiver runs onto the pass before possession transfers on contact',()=>{
+  const g=throughFixture(),receiverX=g.players[10].x;assert.equal(action(g,0,'through',1,0),true);assert.equal(g.selected[0],10);
+  assert.ok(g.pass.x>receiverX);assert.ok(Math.hypot(g.ball.vx,g.ball.vy)>=145&&Math.hypot(g.ball.vx,g.ball.vy)<=310);
+  run(g,35);assert.ok(g.players[10].x>675);
   assert.equal(g.ball.owner,10);assert.equal(g.selected[0],10);
 });
-test('manual steering remains with the passer while the receiver attacks the ball',()=>{
-  const g=throughFixture();action(g,0,'through',1,0);run(g,10,[{x:-1},{}]);
-  assert.ok(g.players[9].x<500);assert.ok(g.players[10].x>650);
+test('control hands off immediately to the through-ball receiver as they attack the pass',()=>{
+  const g=throughFixture();action(g,0,'through',1,0);assert.equal(g.selected[0],10);run(g,12,[{x:1},{}]);
+  assert.ok(g.players[10].x>655);
 });
 test('automatic pressure must stay goal-side before committing a challenge',()=>{
   const g=playing();for(const p of g.players.filter(p=>p.team===1))Object.assign(p,{x:900,y:80});

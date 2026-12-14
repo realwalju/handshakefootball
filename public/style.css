@@ -15,3 +15,67 @@
 #cpuSetup{max-width:340px}#cpuSetup h2{margin-top:0}#cpuForm{display:grid;gap:24px}.cpu-options{display:grid;grid-template-columns:1fr 1fr;gap:12px}.cpu-options label{font-size:11px;color:var(--muted)}.cpu-options select{display:block;width:100%;margin-top:7px;padding:10px 4px;color:var(--cream);background:#203239;border:1px solid #627576;border-radius:3px}
 .touch-actions #sprintTouch{grid-column:1/-1}.practice{font-size:12px;color:var(--accent)}@media(pointer:coarse) and (min-width:560px){.touch-actions{grid-template-columns:repeat(4,1fr)}.touch-actions #sprintTouch{grid-column:span 2}}
 @media(pointer:coarse) and (max-width:559px){.playing .pitch-wrap{height:calc(100dvh - 414px);min-height:180px}}
+
+.offline #createButton,.offline .or,.offline #joinForm{display:none}
+.offline .practice{background:var(--accent);color:#11252a;padding:15px;width:100%;font-weight:bold;margin:0}
+.touch-actions #duelTouch,.touch-actions #sprintTouch{grid-column:span 1}
+.touch-actions #duelTouch:active,.touch-actions #sprintTouch:active{background:var(--accent);color:#15251e}
+@media(pointer:coarse) and (max-width:559px){
+  .touch-actions #sprintTouch{grid-column:span 2}
+}
+/* Let the match fill the desktop. Keep touch controls below the canvas on phones. */
+@media(min-width:760px) and (pointer:fine){
+  .app.playing{max-width:none;padding:0}
+  .playing header,.playing .view-label,.playing .view-hint,.playing .connection,.playing .controls{display:none}
+  .playing .arena{position:relative;border:0;border-radius:0}
+  .playing .pitch-wrap{height:100dvh;max-height:none;min-height:360px}
+  .playing .scorebar,.playing .viewbar,.playing .game-footer,.playing .room-banner{
+    position:absolute;z-index:3;border:0;padding:0;margin:0;pointer-events:none;
+  }
+  .playing button{pointer-events:auto}
+  .playing .scorebar{inset:24px 26px auto;min-height:36px}
+  .playing .scorebug,.playing .viewbar,.playing #playerLabel,.playing .quiet,.playing .room-banner{
+    background:#091622ed;box-shadow:0 4px 15px #040d192b;border-radius:3px;color:white
+  }
+  .playing .scorebug{padding:0;gap:0;overflow:hidden;height:38px}
+  .playing .club{font-size:13px;gap:12px}
+  .playing .club i{height:38px;width:6px}
+  .playing .scorebug b,.playing .score-dash{display:grid;place-items:center;background:#f2f5ea;color:#0d1923;height:100%;font-size:19px}
+  .playing .scorebug b{width:30px}
+  .playing #scoreA{margin-left:12px}.playing #scoreB{margin-right:12px}
+  .playing .scorebug time{border:0;font:700 14px monospace;padding:0 14px}
+  .playing .viewbar{right:26px;top:24px;padding:3px;gap:2px;z-index:4}
+  .playing .view-button{min-height:32px;font-size:11px;border:0;background:transparent;padding:7px 10px}
+  .playing .view-button[aria-pressed=true]{background:#d5f581}
+  .playing .camera-button{margin:0}
+  .playing .game-footer{inset:auto 26px 24px;min-height:0}
+  .playing #playerLabel,.playing .quiet{font-size:11px;letter-spacing:.7px;padding:12px 17px}
+  .playing #playerLabel{border-left:4px solid var(--accent);font-weight:700}
+  .playing #eventLabel,.playing #matchNotice{background:#091622d9;padding:9px 14px;border-radius:3px;font-size:10px;font-weight:bold;color:#fff}
+  .playing .pitch-wrap canvas.radar{right:26px;bottom:75px;width:clamp(148px,13vw,230px);opacity:.82}
+  .playing .room-banner{top:73px;left:26px;padding:5px 10px}
+  .playing .room-banner .quiet{padding:4px}
+  .playing .room-banner #roomHint{display:none}
+  .playing .ticker{max-width:calc(100vw - 575px)}
+}
+@media(min-width:760px) and (max-width:1000px) and (pointer:fine){
+  .playing .ticker{position:absolute;top:50px;left:50%;transform:translateX(-50%);max-width:50vw}
+}
+
+.match-help{display:none}
+@media(min-width:760px) and (pointer:fine){
+  .playing .match-help{display:block;font-weight:bold}
+  .playing .view-button[aria-pressed=true]:not(#view2dButton,#view3dButton){color:#f2f5ea;background:#263846}
+  .playing .scorebar{grid-template-columns:1fr auto 1fr}
+  .playing .scorebug{grid-column:1}
+  .playing .ticker{grid-column:2}
+  .playing .game-footer:has(#rematchButton:not([hidden])) #eventLabel{display:none}
+  .playing .game-footer #rematchButton{background:var(--accent);color:#122322;font-weight:700}
+}
+
+#moment[data-card="red"]{--stripe:#ef4444;background:linear-gradient(105deg,#5a1d24,#331116)}
+.red-cards{font-size:10px;margin:0 2px;letter-spacing:-1px}
+.setpiece-hint{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);background:#0d1c22e6;border:1px solid #d5f58180;color:#f1eee4;padding:6px 14px;border-radius:4px;font-size:10px;font-weight:700;letter-spacing:1px;pointer-events:none;white-space:nowrap;z-index:5}
+
+.playing .setpiece-hint{bottom:75px;max-width:60vw;text-align:center;white-space:normal}
+@media(pointer:coarse){.playing .setpiece-hint{bottom:auto;top:6px;max-width:95%;width:max-content;font-size:9px}}
