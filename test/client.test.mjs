@@ -103,3 +103,27 @@ test('red card events and the match totals agree on the scoreboard',async()=>{
   assert.equal(element('moment').dataset.card,'red');
   assert.ok(element('redB').textContent);assert.equal(element('redA').textContent,'');
 });
+
+test('Q and LB switch with neutral aim, right stick latches, and card overlays auto-hide',async()=>{
+  const {events,pad,element,ctx,run,tick}=await boot();element('practiceButton').onclick();element('cpuForm').onsubmit(submit);
+  run('globalThis._acts=[];const _origAction=action;action=(...a)=>{globalThis._acts.push(a);return _origAction(...a);};');
+  events.keydown({key:'d',target:{matches:()=>false},repeat:false,preventDefault(){}});
+  events.keydown({key:'q',target:{matches:()=>false},repeat:false,preventDefault(){}});
+  events.keyup({key:'q',target:{matches:()=>false}});events.keyup({key:'d',target:{matches:()=>false}});
+  assert.deepEqual([...run('globalThis._acts.slice(-1)[0].slice(2,5)')],['switch',0,0]);
+  pad.axes[0]=1;pad.buttons[4].pressed=true;tick(30);pad.buttons[4].pressed=false;pad.axes[0]=0;tick(50);
+  assert.deepEqual([...run('globalThis._acts.slice(-1)[0].slice(2,5)')],['switch',0,0]);
+  const before=run('globalThis._acts.length');
+  pad.axes[2]=.9;tick(100);tick(400);tick(750);
+  assert.equal(run('globalThis._acts.length')-before,1);
+  pad.axes[2]=0;tick(800);pad.axes[2]=.9;tick(1100);
+  assert.equal(run('globalThis._acts.length')-before,2);
+  run("game.events.push({seq:5,type:'goal',team:0,scorerId:9,scorerName:'SILVA',scorerNumber:10});presentMatch(true);draw(100)");
+  assert.equal(element('momentOverlay').hidden,false);assert.equal(element('momentHeading').textContent,'GOAL · CORAL FC');
+  assert.match(element('momentSub').textContent,/SILVA/);
+  run('draw(5000)');
+  assert.equal(element('moment').hidden,true);assert.equal(element('momentOverlay').hidden,true);
+  const arcs=[];ctx.arc=(...args)=>arcs.push(args);
+  run("game.phase='playing';game.ball.owner=game.selected[0];chargeAction='shoot';chargeStart=100;input={x:1,y:-1,sprint:false,duel:true};draw(400)");
+  assert.deepEqual(arcs.slice(-3).map(a=>a[2]),[3.7,3.2,1]);
+});

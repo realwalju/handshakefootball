@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createGame,step,action,W,H,CROSSBAR} from '../public/engine.js';
+import {createGame,step,action,switchPlayer,bestDefenderForSwitch,shotPreview,W,H,CROSSBAR,GOAL_HALF} from '../public/engine.js';
 
 const playable=(options)=>{const g=createGame(options);g.phase='playing';return g;};
 const clear=(g,except=[])=>{for(const p of g.players)if(!except.includes(p.id)){if(p.n===1){p.x=p.team?W-20:20;p.y=H/2;}else{p.x=p.team?150:60;p.y=p.n*12+20;}p.vx=p.vy=0;}};
@@ -254,4 +254,78 @@ test('only the attacking team can aim and release a corner after setup',()=>{
   assert.equal(action(g,1,'lob'),false);assert.ok(action(g,0,'lob'));
   assert.ok(g.pass.cross&&g.ball.vz>0);assert.equal(g.selected[0],g.pass.to);
   assert.equal(g.phase,'playing');
+});
+
+test('flank finesse shot curls toward corner, previews curved arc, and mirrors symmetry',()=>{
+  const g=playable();clear(g,[9,11]);const shooter=carrier(g,9,W-260,H-120);g.players[11].y=60;
+  const preview=shotPreview(g,shooter,-1,.65,true);
+  assert.equal(preview.finesse,true);assert.ok(Math.abs(preview.spin)>.35);assert.ok(preview.points.length>=6);
+  const startP=preview.points[0],endP=preview.points[preview.points.length-1],midP=preview.points[Math.floor(preview.points.length/2)];
+  const chordY=startP.y+(endP.y-startP.y)*((midP.x-startP.x)/(endP.x-startP.x||1));
+  assert.ok(Math.abs(midP.y-chordY)>2,'expected visibly curved shot preview trajectory');
+  assert.equal(action(g,0,'shoot',1,-1,.65,true),true);
+  assert.equal(g.ball.finesse,true);assert.ok(Math.abs(g.ball.spin)>.35);
+  for(let i=0;i<90&&g.phase==='playing';i++)step(g);
+  assert.ok(g.ball.x>W-40||g.phase==='goal'||g.phase==='setpiece');
+  const away=playable();clear(away,[20,0]);carrier(away,20,260,120);away.players[0].y=H-60;
+  assert.equal(action(away,1,'shoot',-1,1,.65,true),true);
+  assert.equal(away.ball.finesse,true);assert.ok(Math.abs(away.ball.spin)>.35);
+});
+
+test('short tap pass selects nearby support option with controlled pace',()=>{
+  const g=playable();clear(g,[9,6,10]);carrier(g,9,260,340);
+  const near=Object.assign(g.players[6],{x:385,y:345}),far=Object.assign(g.players[10],{x:720,y:340});
+  assert.equal(action(g,0,'pass',1,0,.18),true);
+  assert.equal(g.pass.to,near.id);assert.notEqual(g.pass.to,far.id);
+  assert.ok(Math.hypot(g.ball.vx,g.ball.vy)<260);
+});
+
+test('auto-switch responds to opponent passes and loose balls while respecting manual lock',()=>{
+  const g=playable();clear(g,[4,5,13,20]);g.selected[0]=5;
+  carrier(g,20,520,340);Object.assign(g.players[13],{x:340,y:340});
+  Object.assign(g.players[5],{x:760,y:120});Object.assign(g.players[4],{x:410,y:355});
+  assert.equal(action(g,1,'pass',-1,0,.45),true);
+  step(g);
+  assert.equal(g.selected[0],bestDefenderForSwitch(g,0,5)?.id??4);
+  switchPlayer(g,0,0,0);
+  assert.ok(g.switchLock[0]>0);
+  const lockedId=g.selected[0];
+  g.ball={x:200,y:340,z:0,vx:-140,vy:0,vz:0,owner:null,lock:0,last:1};g.pass=null;
+  Object.assign(g.players[lockedId],{x:650,y:540});Object.assign(g.players[4],{x:250,y:340});
+  step(g);assert.equal(g.selected[0],lockedId);
+  run(g,25);assert.equal(g.switchLock[0],0);
+  g.ball={x:420,y:340,z:0,vx:-80,vy:0,vz:0,owner:null,lock:0,last:1};g.pass=null;
+  Object.assign(g.players[lockedId],{x:650,y:540});Object.assign(g.players[4],{x:435,y:340});
+  step(g);assert.equal(g.selected[0],4);
+});
+
+test('late slide foul positions referee and goal emits scorer metadata without AI crashes',()=>{
+  const g=playable();clear(g,[9,5,13]);const passer=carrier(g,9,520,340);
+  Object.assign(g.players[5],{x:680,y:340});const tackler=Object.assign(g.players[13],{x:504,y:340,fx:1,fy:0,tackleCool:0,cool:0});
+  assert.equal(action(g,0,'pass',1,0,.45),true);
+  step(g);
+  assert.equal(action(g,1,'slide',1,0,.8),true);
+  run(g,2);
+  assert.equal(g.phase,'setpiece');assert.ok(g.lastFoul);assert.equal(g.lastFoul.team,1);
+  assert.ok(Math.hypot(g.referee.x-g.lastFoul.x,g.referee.y-g.lastFoul.y)<75);
+  const goalGame=playable();clear(goalGame,[9]);const scorer=carrier(goalGame,9,W-120,H/2);goalGame.players[11].y=40;
+  assert.equal(action(goalGame,0,'shoot',1,0,.6),true);
+  for(let i=0;i<90&&goalGame.phase==='playing';i++)step(goalGame);
+  assert.equal(goalGame.phase,'goal');
+  const goalEvt=goalGame.events.find(e=>e.type==='goal');
+  assert.equal(goalEvt?.scorerId,scorer.id);assert.equal(goalEvt?.scorerNumber,scorer.n);
+  const fullAi=createGame({difficulty:'hard'});fullAi.bot=[true,true];fullAi.phase='playing';
+  run(fullAi,360);
+  assert.ok(fullAi.players.every(p=>Number.isFinite(p.x)&&Number.isFinite(p.y)));
+  const awaySlide=playable();clear(awaySlide,[9,5,13]);carrier(awaySlide,9,520,340);
+  Object.assign(awaySlide.players[5],{x:680,y:340});
+  Object.assign(awaySlide.players[13],{x:502,y:340,fx:-1,fy:0,tackleCool:0,cool:0});
+  assert.equal(action(awaySlide,0,'pass',1,0,.45),true);
+  assert.equal(action(awaySlide,1,'slide',-1,0,.8),true);
+  step(awaySlide);assert.equal(awaySlide.phase,'playing');assert.equal(awaySlide.stats.fouls[1],0);
+  const og=playable();clear(og);og.players[11].y=40;og.players[12].x=400;
+  og.ball={x:W-2,y:H/2,z:0,vx:180,vy:0,vz:0,owner:null,lock:0,last:1,lastPlayer:12};
+  step(og);
+  const ogEvt=og.events.find(e=>e.type==='goal');
+  assert.equal(ogEvt?.ownGoal,true);assert.equal(ogEvt?.scorerId,-1);assert.match(ogEvt?.scorerName||'',/\(OG\)/);
 });

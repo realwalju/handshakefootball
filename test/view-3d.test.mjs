@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import {createWorld,createPlayerModel,updatePlayerModel,updateBall,updateCrowd,fitWideCamera,followFrame,matchFrame,goalBall,sidelineCameraPose,broadcastCameraPose,updateGoalNets,selectQuality,createQualityMonitor,updateQualityMonitor} from '../src/view-3d.js';
-import {W,H} from '../public/engine.js';
+import {createWorld,createPlayerModel,updatePlayerModel,updateBall,updateCrowd,fitWideCamera,followFrame,matchFrame,goalBall,sidelineCameraPose,broadcastCameraPose,updateGoalNets,updateAimCurve,sprayTurf,updateTurfSpray,selectQuality,createQualityMonitor,updateQualityMonitor} from '../src/view-3d.js';
+import {W,H,createGame,shotPreview} from '../public/engine.js';
 
 test('3D world has 22 articulated players, two goals and a grounded ball',()=>{
   const world=createWorld();assert.equal(world.players.size,22);
@@ -270,4 +270,44 @@ test('sideline lens is closer for dribbles and widens for aerial play',()=>{
   const pose=y=>sidelineCameraPose(frame,ball,1.7,y,new THREE.Vector3(),new THREE.Vector3());
   assert.ok(pose(0).position.y<broadcastCameraPose(frame).position.y);
   assert.ok(pose(5).position.z>pose(0).position.z);
+});
+
+test('3D slides stay grounded, kicks mirror both feet, and card reach animates cleanly',()=>{
+  const base={id:4,n:5,team:0,x:500,y:340,fx:1,fy:0,vx:0,vy:0};
+  const slideModel=createPlayerModel(base);
+  updatePlayerModel(slideModel,{...base,vx:110,motion:'slide',motionTime:.26},100);
+  assert.equal(slideModel.userData.rig.position.y,0);
+  assert.ok(slideModel.userData.bones.hips.position.y<.6);
+  updatePlayerModel(slideModel,{...base,motion:null,motionTime:0},900);
+  assert.ok(Math.abs(slideModel.userData.bones.hips.position.y-.95)<.01);
+  const rightModel=createPlayerModel(base),leftModel=createPlayerModel(base);
+  updatePlayerModel(rightModel,{...base,motion:'kick',motionTime:.12,kickFoot:'R',kickSpin:.55},200);
+  updatePlayerModel(leftModel,{...base,motion:'kick',motionTime:.12,kickFoot:'L',kickSpin:.55},200);
+  assert.ok(Math.abs(rightModel.userData.limbs[0].leg.rotation.y)>Math.abs(leftModel.userData.limbs[0].leg.rotation.y));
+  assert.ok(Math.abs(leftModel.userData.limbs[1].leg.rotation.y)>Math.abs(rightModel.userData.limbs[1].leg.rotation.y));
+  const ref={id:22,n:0,role:'REF',x:480,y:300,vx:0,vy:0,fx:1,fy:0,point:1,signalTime:1.58,card:true};
+  const refModel=createPlayerModel(ref);
+  updatePlayerModel(refModel,ref,0);
+  const drawZ=refModel.userData.bones.upperArmL.rotation.z;
+  updatePlayerModel(refModel,{...ref,signalTime:1},400);
+  assert.ok(refModel.userData.bones.upperArmL.rotation.z>drawZ);
+  assert.ok(refModel.userData.bones.upperArmL.rotation.z>2.8);
+});
+
+test('3D curved shot preview, spinning ball wake, and turf spray particles update and expire cleanly',()=>{
+  const world=createWorld(),g=createGame();g.phase='playing';
+  assert.ok(world.scene.getObjectByName('pitchside-equipment')?.geometry?.attributes?.color);
+  const taker=g.players[9];Object.assign(taker,{x:820,y:490,fx:1,fy:0});
+  const preview=shotPreview(g,taker,-1,.7,true);
+  updateAimCurve(world,preview);
+  assert.equal(world.aimCurveDots.visible,true);assert.ok(world.aimCurveDots.count>=5);
+  updateAimCurve(world,null);assert.equal(world.aimCurveDots.visible,false);assert.equal(world.aimCurveDots.count,0);
+  updateBall(world,{x:600,y:340,z:12,vx:400,vy:60,vz:80,spin:-.45,finesse:true,owner:null},1/60,false,0);
+  assert.equal(world.ballTrail.visible,true);assert.ok(world.ballTrail.count>0);
+  updateBall(world,{x:600,y:340,z:0,vx:0,vy:0,vz:0,spin:0,owner:9},1/60,false,0);
+  assert.equal(world.ballTrail.visible,false);
+  sprayTurf(world,500,340,8,1,0);updateTurfSpray(world,.05);
+  assert.equal(world.turfSpray.visible,true);assert.equal(world.turfSpray.count,8);
+  for(let i=0;i<20;i++)updateTurfSpray(world,.05);
+  assert.equal(world.turfSpray.visible,false);assert.equal(world.turfSpray.count,0);
 });

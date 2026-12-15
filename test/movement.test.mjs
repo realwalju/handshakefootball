@@ -79,3 +79,16 @@ test('rooms created before the movement update can continue safely',()=>{
   for(const p of g.players){delete p.planTime;delete p.runTime;delete p.keeperHold;delete p.decisionTime;}
   run(g,60);for(const p of g.players){assert.ok(Number.isFinite(p.x+p.y+p.vx+p.vy));assert.ok(p.x>=0&&p.x<=W&&p.y>=0&&p.y<=H);}
 });
+test('first touch preserves stride momentum and AI presser engages goal-side contain',()=>{
+  const g=playing(),p=g.players[6];g.selected[0]=p.id;p.cool=0;p.vx=76;p.vy=0;p.fx=1;p.fy=0;
+  for(const q of g.players)if(q.id!==p.id){q.x=q.team?990:90;q.y=80;q.vx=q.vy=0;}
+  g.ball={x:p.x-11,y:p.y,vx:150,vy:0,owner:null,lock:0,last:1};
+  step(g,[{x:1},{}],1/60);
+  assert.equal(g.ball.owner,p.id);assert.ok(p.controlTime>0&&p.controlTime<=.28);assert.ok(p.vx>55);
+  const ai=playing();ai.bot=[false,true];
+  for(const q of ai.players){q.x=q.team?W-90:90;q.y=80;q.vx=q.vy=0;}
+  const carrier=Object.assign(ai.players[9],{x:540,y:340,fx:1,fy:0});ai.ball={x:550,y:340,z:0,vx:0,vy:0,vz:0,owner:9,lock:0,last:0};
+  const presser=Object.assign(ai.players[15],{x:595,y:340,fx:-1,fy:0});
+  for(let i=0;i<15;i++)step(ai);
+  assert.equal(presser.duel,true);assert.ok(presser.x>carrier.x);
+});

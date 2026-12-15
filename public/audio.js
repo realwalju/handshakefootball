@@ -49,7 +49,7 @@ export function createMatchAudio(){
   function whistle(time,length){
     tone(time,2140,2060,length,.105);tone(time,2230,2160,length,.065);
   }
-  function play(e){
+  function play(e,suppressWhistle=false){
     const t=ctx.currentTime;
     switch(e.type){
       case 'whistle':
@@ -59,18 +59,18 @@ export function createMatchAudio(){
         break;
       case 'card':{
         const sentOff=e.color==='red'||e.color==='second-yellow';
-        whistle(t,sentOff?.58:.43);
+        if(!suppressWhistle)whistle(t,sentOff?.58:.43);
         wash(t+.05,580,sentOff?1.4:.95,sentOff?.55:.36,.15);
         break;
       }
       case 'kick':{
         const power=Math.max(0,Math.min(1,e.power??.5));
         tone(t,106+48*power,43,.12+.08*power,.15+.31*power);
-        wash(t,900,.085,.06+.13*power);break;
+        wash(t,e.finesse?1380:900,e.finesse?.13:.085,(e.finesse?.1:.06)+.13*power);break;
       }
       case 'touch': tone(t,96,53,.085,.12);break;
       case 'header': tone(t,175,76,.115,.2,'triangle');break;
-      case 'tackle': wash(t,1050,.26,.32,.025);break;
+      case 'tackle': wash(t,e.slide?820:1050,e.slide?.32:.26,e.slide?.36:.32,.025);break;
       case 'goal': wash(t,2600,.18,.23);wash(t,840,2.3,.78,.35);break;
       case 'post':
         tone(t,680,420,.36,.24,'triangle',.004);
@@ -83,10 +83,13 @@ export function createMatchAudio(){
   function update(game,live=true){
     const events=game.events||[],first=lastSeq===null;
     if(first)lastSeq=-Infinity;
+    const fresh=[];
     for(const e of events){
       if(!(e.seq>lastSeq))continue;lastSeq=e.seq;
-      if(!first&&live&&!muted&&ctx?.state==='running')play(e);
+      fresh.push(e);
     }
+    const hadWhistle=fresh.some(e=>e.type==='whistle');
+    if(!first&&live&&!muted&&ctx?.state==='running')for(const e of fresh)play(e,hadWhistle&&e.type==='card');
     const x=game.ball?.x;
     const finalThird=x<W/3||x>2*W/3;
     setBed(!live||game.phase==='ended'?0:(finalThird ? .105 : .065));
