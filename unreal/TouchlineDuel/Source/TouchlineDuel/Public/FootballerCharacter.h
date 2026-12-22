@@ -15,10 +15,15 @@ class ATouchlineGameMode;
  * Uses UCharacterMovementComponent for momentum, stamina-gated sprinting,
  * speed-modulated turn rates, and exposes clean animation/Motion-Matching state.
  */
+class UAthleteVisualComponent;
+
 UCLASS()
 class TOUCHLINEDUEL_API AFootballerCharacter : public ACharacter
 {
 	GENERATED_BODY()
+
+	UPROPERTY(VisibleAnywhere, Category = "Footballer|Visuals")
+	TObjectPtr<UAthleteVisualComponent> AthleteVisual;
 
 public:
 	AFootballerCharacter();

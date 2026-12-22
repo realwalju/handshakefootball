@@ -452,6 +452,19 @@ void UTeamTacticalCoordinator::PlanPlayerMovement(
 				FMath::Clamp(BallLoc.Y + RefVel.Y * 0.18f, -TouchlinePitch::HalfWidthCm + 150.f, TouchlinePitch::HalfWidthCm - 150.f));
 			SpeedCm = 680.f;
 		}
+		// Behind a nearby carrier there is no legal tackle, so curve round to the ball side first.
+		if (IsValid(Owner) && DistOwn < 320.f)
+		{
+			const FVector2D Fwd(Owner->GetActorForwardVector().GetSafeNormal2D());
+			const FVector2D Offset(Player->GetActorLocation() - Owner->GetActorLocation());
+			if (FVector2D::DotProduct(Fwd, Offset.GetSafeNormal()) < -0.45f)
+			{
+				const FVector2D Side(-Fwd.Y, Fwd.X);
+				const float SideSign = FVector2D::DotProduct(Side, Offset) >= 0.f ? 1.f : -1.f;
+				TargetXY = FVector2D(Owner->GetActorLocation()) + Side * SideSign * 150.f + Fwd * 60.f;
+				SpeedCm = 680.f;
+			}
+		}
 		Intent = ETacticalIntent::Press;
 	}
 	else if (!Ctx.bTeamHasPossession && Player == Ctx.Cover)

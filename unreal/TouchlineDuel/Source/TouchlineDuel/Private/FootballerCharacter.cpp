@@ -1,5 +1,9 @@
 #include "FootballerCharacter.h"
 #include "FootballBall.h"
+#include "AthleteVisualComponent.h"
+#include "TouchlineAnimInstance.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
 #include "TeamTacticalCoordinator.h"
 #include "TouchlineGameMode.h"
 #include "Components/CapsuleComponent.h"
@@ -20,6 +24,8 @@ AFootballerCharacter::AFootballerCharacter()
 	GetCapsuleComponent()->SetCollisionResponseToChannel(ECC_PhysicsBody, ECR_Ignore);
 
 	UCharacterMovementComponent* MoveComp = GetCharacterMovement();
+	// Footballers are never possessed (the GameMode drives them), so movement must run without a controller
+	MoveComp->bRunPhysicsWithNoController = true;
 	MoveComp->bOrientRotationToMovement = true;
 	MoveComp->RotationRate = FRotator(0.f, 480.f, 0.f);
 	MoveComp->MaxWalkSpeed = TouchlinePitch::JogSpeedCm;
@@ -41,6 +47,12 @@ AFootballerCharacter::AFootballerCharacter()
 	{
 		PlaceholderBodyMesh->SetStaticMesh(CylinderFinder.Object);
 	}
+
+	PlaceholderBodyMesh->SetVisibility(false);
+	PlaceholderBodyMesh->SetHiddenInGame(true);
+
+	AthleteVisual = CreateDefaultSubobject<UAthleteVisualComponent>(TEXT("AthleteVisual"));
+	AthleteVisual->SetupAttachment(GetCapsuleComponent());
 
 	SelectionRingMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("SelectionRingMesh"));
 	SelectionRingMesh->SetupAttachment(RootComponent);
@@ -66,10 +78,30 @@ void AFootballerCharacter::BeginPlay()
 {
 	Super::BeginPlay();
 
+	// Use the motion-captured mannequin when its assets are present, otherwise keep the built-in figure.
+	if (GetMesh() && !GetMesh()->GetSkeletalMeshAsset())
+	{
+		if (USkeletalMesh* Mannequin = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Characters/UEFN_Mannequin/Meshes/SKM_UEFN_Mannequin.SKM_UEFN_Mannequin")))
+		{
+			GetMesh()->SetSkeletalMeshAsset(Mannequin);
+			GetMesh()->SetRelativeLocationAndRotation(FVector(0.f, 0.f, -90.f), FRotator(0.f, -90.f, 0.f));
+			GetMesh()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			GetMesh()->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+			if (UMaterialInterface* Kit = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Characters/UEFN_Mannequin/Materials/MI_UEFN_Mannequin_CMC.MI_UEFN_Mannequin_CMC")))
+			{
+				for (int32 Slot = 0; Slot < GetMesh()->GetNumMaterials(); ++Slot)
+				{
+					GetMesh()->SetMaterial(Slot, Kit);
+				}
+			}
+			GetMesh()->SetAnimInstanceClass(UTouchlineAnimInstance::StaticClass());
+		}
+	}
+
 	// Hide primitive placeholder automatically once a real SkeletalMesh (e.g. GASP / Mannequin) is assigned
 	if (GetMesh() && GetMesh()->GetSkeletalMeshAsset() != nullptr)
 	{
-		PlaceholderBodyMesh->SetVisibility(false);
+		AthleteVisual->SetVisibility(false, true); // a real skeletal mesh takes over
 	}
 	RefreshTeamVisualColors();
 }
@@ -249,7 +281,14 @@ void AFootballerCharacter::DriveLocomotion(
 
 	// Athletic turn curve: high-speed sprinting turns wider than slow dribbling
 	const float SpeedRatio = FMath::Clamp(GetVelocity().Size2D() / TouchlinePitch::SprintSpeedCm, 0.f, 1.f);
-	const float TurnDegPerSec = bCarrying ? (540.f - SpeedRatio * 220.f) : (620.f - SpeedRatio * 180.f);
+	const float TurnDegPerSec = bCarrying ? (520.f - SpeedRatio * 300.f) : (600.f - SpeedRatio * 320.f);
+
+	// Weight: quick off the mark, slower to reach top speed, and momentum that carries through turns.
+	MoveComp->MaxAcceleration = FMath::Lerp(950.f, 420.f, SpeedRatio);
+	MoveComp->BrakingDecelerationWalking = 1000.f;
+	MoveComp->GroundFriction = FMath::Lerp(4.5f, 2.0f, SpeedRatio);
+	MoveComp->bUseSeparateBrakingFriction = true;
+	MoveComp->BrakingFriction = 1.4f;
 	MoveComp->RotationRate = FRotator(0.f, TurnDegPerSec, 0.f);
 
 	if (bIsJockeying && IsValid(Ball))
@@ -621,6 +660,32 @@ void AFootballerCharacter::TriggerMotion(EFootballerMotion Motion, float Duratio
 
 void AFootballerCharacter::RefreshTeamVisualColors()
 {
+	if (AthleteVisual)
+	{
+		const bool bKeeper = Attributes.Role == EPlayerRole::GK;
+		const bool bCoral = Team == ETouchlineTeam::Coral;
+		const FLinearColor Shirt = bKeeper
+			? (bCoral ? FLinearColor(0.89f, 0.75f, 0.31f) : FLinearColor(0.47f, 0.81f, 0.35f))
+			: (bCoral ? FLinearColor(0.72f, 0.035f, 0.025f) : FLinearColor(0.11f, 0.42f, 0.80f));
+		const FLinearColor Shorts = bCoral ? FLinearColor(0.9f, 0.9f, 0.88f) : FLinearColor(0.03f, 0.06f, 0.18f);
+		static const FLinearColor Skins[] = { {0.72f,0.48f,0.33f}, {0.48f,0.28f,0.16f}, {0.22f,0.11f,0.06f}, {0.60f,0.38f,0.24f} };
+		static const FLinearColor Hairs[] = { {0.02f,0.015f,0.01f}, {0.12f,0.06f,0.02f}, {0.55f,0.38f,0.12f} };
+		const int32 Seed = FMath::Abs(PlayerId);
+		AthleteVisual->SetKit(Shirt, Shorts, Skins[Seed % 4], Hairs[(Seed / 2) % 3], Attributes.SquadNumber, bKeeper);
+
+		if (GetMesh() && GetMesh()->GetSkeletalMeshAsset())
+		{
+			for (int32 Slot = 0; Slot < GetMesh()->GetNumMaterials(); ++Slot)
+			{
+				if (UMaterialInstanceDynamic* Material = GetMesh()->CreateDynamicMaterialInstance(Slot))
+				{
+					Material->SetVectorParameterValue(TEXT("Primary Color"), Shirt);
+					Material->SetVectorParameterValue(TEXT("Secondary Color"), Shorts);
+				}
+			}
+		}
+	}
+
 	if (!PlaceholderBodyMesh || !SelectionRingMesh)
 	{
 		return;
@@ -630,20 +695,16 @@ void AFootballerCharacter::RefreshTeamVisualColors()
 		? (Team == ETouchlineTeam::Coral ? FLinearColor(0.89f, 0.75f, 0.31f) : FLinearColor(0.47f, 0.81f, 0.35f))
 		: (Team == ETouchlineTeam::Coral ? FLinearColor(0.94f, 0.43f, 0.33f) : FLinearColor(0.55f, 0.80f, 0.92f));
 
-	if (UMaterialInterface* BaseMat = PlaceholderBodyMesh->GetMaterial(0))
+	if (UMaterialInstanceDynamic* DynMat = PlaceholderBodyMesh->CreateDynamicMaterialInstance(0))
 	{
-		UMaterialInstanceDynamic* DynMat = UMaterialInstanceDynamic::Create(BaseMat, this);
 		DynMat->SetVectorParameterValue(TEXT("Color"), KitColor);
 		DynMat->SetVectorParameterValue(TEXT("BaseColor"), KitColor);
-		PlaceholderBodyMesh->SetMaterial(0, DynMat);
 	}
 
-	if (UMaterialInterface* RingBase = SelectionRingMesh->GetMaterial(0))
+	if (UMaterialInstanceDynamic* RingMat = SelectionRingMesh->CreateDynamicMaterialInstance(0))
 	{
-		UMaterialInstanceDynamic* RingMat = UMaterialInstanceDynamic::Create(RingBase, this);
 		const FLinearColor RingColor = Team == ETouchlineTeam::Coral ? FLinearColor(0.84f, 0.96f, 0.51f) : FLinearColor(0.48f, 0.88f, 1.0f);
 		RingMat->SetVectorParameterValue(TEXT("Color"), RingColor);
 		RingMat->SetVectorParameterValue(TEXT("BaseColor"), RingColor);
-		SelectionRingMesh->SetMaterial(0, RingMat);
 	}
 }

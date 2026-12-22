@@ -10,6 +10,24 @@ ABroadcastCameraActor::ABroadcastCameraActor()
 
 	CameraComponent = CreateDefaultSubobject<UCameraComponent>(TEXT("CameraComponent"));
 	CameraComponent->FieldOfView = BroadcastFov;
+
+	// Television-style grade: soft motion blur and bloom, grounded contact shadows, richer colour.
+	FPostProcessSettings& Post = CameraComponent->PostProcessSettings;
+	// The floodlit, sunlit pitch blows out on default auto exposure.
+	Post.bOverride_AutoExposureBias = true;
+	Post.AutoExposureBias = -0.55f;
+	Post.bOverride_MotionBlurAmount = true;
+	Post.MotionBlurAmount = 0.35f;
+	Post.bOverride_BloomIntensity = true;
+	Post.BloomIntensity = 0.5f;
+	Post.bOverride_AmbientOcclusionIntensity = true;
+	Post.AmbientOcclusionIntensity = 0.7f;
+	Post.bOverride_VignetteIntensity = true;
+	Post.VignetteIntensity = 0.3f;
+	Post.bOverride_ColorSaturation = true;
+	Post.ColorSaturation = FVector4(1.06, 1.06, 1.06, 1.0);
+	Post.bOverride_ColorContrast = true;
+	Post.ColorContrast = FVector4(1.08, 1.08, 1.08, 1.0);
 	RootComponent = CameraComponent;
 }
 
@@ -123,7 +141,7 @@ void ABroadcastCameraActor::UpdateCameraTransform(float DeltaTime, bool bSnap)
 	else
 	{
 		const float D = SmoothedDistanceCm * 1.3f - 1250.f;
-		CamPos = FVector(FinalTarget.X, FinalTarget.Y + D * 1.04f, D * 0.58f);
+		CamPos = FVector(FinalTarget.X, FinalTarget.Y + D * 1.08f, D * 0.47f);
 	}
 
 	const FRotator LookRot = (FinalTarget - CamPos).Rotation();

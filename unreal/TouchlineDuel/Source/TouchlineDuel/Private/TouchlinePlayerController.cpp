@@ -1,5 +1,6 @@
 #include "TouchlinePlayerController.h"
 #include "TouchlineGameMode.h"
+#include "TouchlineHUD.h"
 #include "FootballerCharacter.h"
 #include "FootballBall.h"
 #include "BroadcastCameraActor.h"
@@ -16,6 +17,7 @@ ATouchlinePlayerController::ATouchlinePlayerController()
 {
 	// Keep the shared broadcast camera active instead of locking onto individual pawns
 	bAutoManageActiveCameraTarget = false;
+	bShouldPerformFullTickWhenPaused = true;
 }
 
 void ATouchlinePlayerController::BeginPlay()
@@ -93,6 +95,10 @@ void ATouchlinePlayerController::SetupInputComponent()
 		{
 			EIC->BindAction(SlideOrFeintAction, ETriggerEvent::Started, this, &ATouchlinePlayerController::OnSlideOrFeintPressed);
 		}
+		if (PauseAction)
+		{
+			EIC->BindAction(PauseAction, ETriggerEvent::Started, this, &ATouchlinePlayerController::OnPausePressed);
+		}
 		if (ToggleCameraAction)
 		{
 			EIC->BindAction(ToggleCameraAction, ETriggerEvent::Started, this, &ATouchlinePlayerController::OnToggleCameraPressed);
@@ -118,6 +124,7 @@ void ATouchlinePlayerController::EnsureRuntimeInputAssets()
 	{
 		UInputAction* Action = NewObject<UInputAction>(this, Name);
 		Action->ValueType = Type;
+		Action->bTriggerWhenPaused = true;
 		return Action;
 	};
 
@@ -132,6 +139,7 @@ void ATouchlinePlayerController::EnsureRuntimeInputAssets()
 	if (!SwitchAction)        SwitchAction = MakeAction(TEXT("IA_TouchlineSwitch"), EInputActionValueType::Boolean);
 	if (!TackleAction)        TackleAction = MakeAction(TEXT("IA_TouchlineTackle"), EInputActionValueType::Boolean);
 	if (!SlideOrFeintAction)  SlideOrFeintAction = MakeAction(TEXT("IA_TouchlineSlideFeint"), EInputActionValueType::Boolean);
+	if (!PauseAction)         PauseAction = MakeAction(TEXT("IA_TouchlinePause"), EInputActionValueType::Boolean);
 	if (!ToggleCameraAction)  ToggleCameraAction = MakeAction(TEXT("IA_TouchlineToggleCamera"), EInputActionValueType::Boolean);
 
 	// Wait until LocalPlayer exists before building key mappings so Player 2 does not inherit Player 1 keyboard keys.
@@ -178,7 +186,8 @@ void ATouchlinePlayerController::EnsureRuntimeInputAssets()
 		DefaultMappingContext->MapKey(ShootAction, EKeys::Gamepad_FaceButton_Left);        // X / Square
 		DefaultMappingContext->MapKey(TackleAction, EKeys::Gamepad_FaceButton_Right);      // B / Circle
 		DefaultMappingContext->MapKey(SwitchAction, EKeys::Gamepad_LeftShoulder);          // LB / L1
-		DefaultMappingContext->MapKey(ToggleCameraAction, EKeys::Gamepad_Special_Right);   // Start / Options
+		DefaultMappingContext->MapKey(ToggleCameraAction, EKeys::Gamepad_Special_Left);    // Back / Share
+		DefaultMappingContext->MapKey(PauseAction, EKeys::Gamepad_Special_Right);         // Start / Options
 
 		// Keyboard bindings for Player 0 (matches README.md table)
 		if (LP->GetControllerId() == 0)
@@ -195,6 +204,9 @@ void ATouchlinePlayerController::EnsureRuntimeInputAssets()
 			DefaultMappingContext->MapKey(SprintAction, EKeys::LeftShift);
 			DefaultMappingContext->MapKey(JockeyFinesseAction, EKeys::C);
 			DefaultMappingContext->MapKey(PassAction, EKeys::J);
+			DefaultMappingContext->MapKey(PassAction, EKeys::Enter);
+			DefaultMappingContext->MapKey(PauseAction, EKeys::P);
+			DefaultMappingContext->MapKey(PauseAction, EKeys::Escape);
 			DefaultMappingContext->MapKey(ThroughAction, EKeys::L);
 			DefaultMappingContext->MapKey(LobAction, EKeys::I);
 			DefaultMappingContext->MapKey(ShootAction, EKeys::K);
@@ -221,9 +233,39 @@ void ATouchlinePlayerController::ApplyMappingContext()
 	}
 }
 
+ATouchlineHUD* ATouchlinePlayerController::GetMenuHUD() const
+{
+	const APlayerController* First = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr;
+	return First ? Cast<ATouchlineHUD>(First->GetHUD()) : nullptr;
+}
+
+void ATouchlinePlayerController::OnPausePressed()
+{
+	if (ATouchlineHUD* Hud = GetMenuHUD())
+	{
+		bIsChargingKick = false;
+		CurrentInputState = FFootballerInputState{};
+		Hud->TogglePause();
+	}
+}
+
 void ATouchlinePlayerController::OnMoveTriggered(const FInputActionValue& Value)
 {
 	const FVector2D Raw = Value.Get<FVector2D>();
+	if (ATouchlineHUD* Hud = GetMenuHUD(); Hud && Hud->IsMenuOpen())
+	{
+		if (Raw.Size() < 0.3f)
+		{
+			bMenuStickLatched = false;
+		}
+		else if (!bMenuStickLatched && Raw.Size() > 0.5f)
+		{
+			bMenuStickLatched = true;
+			if (FMath::Abs(Raw.Y) >= FMath::Abs(Raw.X)) Hud->MenuMove(Raw.Y > 0.f ? -1 : 1);
+			else Hud->MenuAdjust(Raw.X > 0.f ? 1 : -1);
+		}
+		return;
+	}
 	// Up (+Y on stick/W) moves toward far touchline (-Y in world); Right (+X) moves +X
 	CurrentInputState.MoveAxis = FVector2D(Raw.X, -Raw.Y);
 	if (CurrentInputState.MoveAxis.Size() > 1.f)
@@ -234,11 +276,14 @@ void ATouchlinePlayerController::OnMoveTriggered(const FInputActionValue& Value)
 
 void ATouchlinePlayerController::OnMoveCompleted(const FInputActionValue& Value)
 {
+	bMenuStickLatched = false;
 	CurrentInputState.MoveAxis = FVector2D::ZeroVector;
 }
 
 void ATouchlinePlayerController::OnRightStickTriggered(const FInputActionValue& Value)
 {
+	if (const ATouchlineHUD* Hud = GetMenuHUD(); Hud && Hud->IsMenuOpen()) return;
+
 	const FVector2D Raw = Value.Get<FVector2D>();
 	const FVector2D WorldDir(Raw.X, -Raw.Y);
 	const float Mag = WorldDir.Size();
@@ -272,6 +317,11 @@ void ATouchlinePlayerController::OnJockeyChanged(const FInputActionValue& Value,
 
 void ATouchlinePlayerController::BeginKickCharge(const FInputActionValue& Value, EKickKind Kind)
 {
+	if (ATouchlineHUD* Hud = GetMenuHUD(); Hud && Hud->IsMenuOpen())
+	{
+		if (Kind == EKickKind::Pass) Hud->MenuConfirm();
+		return;
+	}
 	ATouchlineGameMode* GM = GetWorld() ? GetWorld()->GetAuthGameMode<ATouchlineGameMode>() : nullptr;
 	if (!GM) return;
 
@@ -307,6 +357,8 @@ void ATouchlinePlayerController::ReleaseKickCharge(const FInputActionValue& Valu
 
 void ATouchlinePlayerController::OnSwitchPressed()
 {
+	if (const ATouchlineHUD* Hud = GetMenuHUD(); Hud && Hud->IsMenuOpen()) return;
+
 	if (ATouchlineGameMode* GM = GetWorld() ? GetWorld()->GetAuthGameMode<ATouchlineGameMode>() : nullptr)
 	{
 		GM->HandlePlayerSwitch(ControlledTeam, FVector2D::ZeroVector);
@@ -315,6 +367,8 @@ void ATouchlinePlayerController::OnSwitchPressed()
 
 void ATouchlinePlayerController::OnTacklePressed()
 {
+	if (const ATouchlineHUD* Hud = GetMenuHUD(); Hud && Hud->IsMenuOpen()) return;
+
 	if (ATouchlineGameMode* GM = GetWorld() ? GetWorld()->GetAuthGameMode<ATouchlineGameMode>() : nullptr)
 	{
 		if (!GM->DoesTeamHavePossession(ControlledTeam))
@@ -330,6 +384,8 @@ void ATouchlinePlayerController::OnTacklePressed()
 
 void ATouchlinePlayerController::OnSlideOrFeintPressed()
 {
+	if (const ATouchlineHUD* Hud = GetMenuHUD(); Hud && Hud->IsMenuOpen()) return;
+
 	if (ATouchlineGameMode* GM = GetWorld() ? GetWorld()->GetAuthGameMode<ATouchlineGameMode>() : nullptr)
 	{
 		GM->HandlePlayerSlideOrFeint(ControlledTeam, GetWorldAimDirection());

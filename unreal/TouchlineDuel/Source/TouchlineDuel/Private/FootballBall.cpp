@@ -31,7 +31,7 @@ AFootballBall::AFootballBall()
 	CollisionSphere->SetLinearDamping(0.f); // Drag is applied explicitly in UpdateFreeFlightForces to match solvers
 	CollisionSphere->SetAngularDamping(0.35f);
 	CollisionSphere->BodyInstance.bUseCCD = true;
-	CollisionSphere->SetMassOverrideInKg(NAME_None, 0.43f, true);
+	CollisionSphere->BodyInstance.SetMassOverride(0.43f, true); // SetMassOverrideInKg is not safe during CDO construction
 	RootComponent = CollisionSphere;
 
 	BallMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("BallMesh"));
@@ -202,7 +202,9 @@ void AFootballBall::UpdatePossessedDribble(float DeltaTime)
 
 	const float ReachCm = OwnerPlayer->bIsJockeying
 		? 47.f
-		: 52.f + RunRatio * RunRatio * (54.f + 36.f * FMath::Sin(DribbleTouchPhase));
+		: 52.f + RunRatio * RunRatio * (54.f + 36.f * FMath::Sin(DribbleTouchPhase))
+			// Sprinting knocks the ball further ahead between touches, leaving it exposed.
+			+ (OwnerPlayer->bIsSprinting ? RunRatio * 75.f * (0.5f + 0.5f * FMath::Sin(DribbleTouchPhase)) : 0.f);
 	const float LateralCm = RunRatio * FMath::Sin(DribbleTouchPhase * 0.5f) * 16.5f;
 	const FVector RightVec(-Facing.Y, Facing.X, 0.f);
 
@@ -212,7 +214,7 @@ void AFootballBall::UpdatePossessedDribble(float DeltaTime)
 		TouchlinePitch::BallRadiusCm
 	);
 
-	const float Rate = OwnerPlayer->ControlSettlingTime > 0.f ? 19.f : (OwnerPlayer->bIsJockeying ? 32.f : 26.f - RunRatio * 6.f);
+	const float Rate = OwnerPlayer->ControlSettlingTime > 0.f ? 12.f : (OwnerPlayer->bIsJockeying ? 30.f : 22.f - RunRatio * 9.f);
 	const float Decay = FMath::Exp(-Rate * DeltaTime);
 
 	FVector Pos = GetActorLocation();

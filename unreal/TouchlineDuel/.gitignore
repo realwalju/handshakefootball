@@ -15,3 +15,7 @@ Build/
 !Source/**
 !Config/**
 !Content/**
+
+# Epic sample assets copied in locally (from Game Animation Sample); not redistributed
+Content/Characters/
+Content/Misc/

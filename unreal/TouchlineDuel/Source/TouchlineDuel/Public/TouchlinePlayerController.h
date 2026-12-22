@@ -20,6 +20,13 @@ class TOUCHLINEDUEL_API ATouchlinePlayerController : public APlayerController
 {
 	GENERATED_BODY()
 
+	UPROPERTY()
+	TObjectPtr<class UInputAction> PauseAction;
+
+	bool bMenuStickLatched = false;
+	void OnPausePressed();
+	class ATouchlineHUD* GetMenuHUD() const;
+
 public:
 	ATouchlinePlayerController();
 

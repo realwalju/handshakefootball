@@ -4,6 +4,10 @@
 #include "FootballerCharacter.h"
 #include "BroadcastCameraActor.h"
 #include "TeamTacticalCoordinator.h"
+#include "TouchlineHUD.h"
+#include "TouchlineAudioComponent.h"
+#include "StadiumBuilder.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "../TouchlineDuel.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -20,6 +24,8 @@ ATouchlineGameMode::ATouchlineGameMode()
 
 	PlayerControllerClass = ATouchlinePlayerController::StaticClass();
 	DefaultPawnClass = nullptr; // Controllers drive selected AFootballerCharacter pawns via GameMode
+	HUDClass = ATouchlineHUD::StaticClass();
+	MatchAudio = CreateDefaultSubobject<UTouchlineAudioComponent>(TEXT("MatchAudio"));
 
 	TacticalCoordinator = CreateDefaultSubobject<UTeamTacticalCoordinator>(TEXT("TacticalCoordinator"));
 }
@@ -28,6 +34,10 @@ void ATouchlineGameMode::BeginPlay()
 {
 	Super::BeginPlay();
 
+	if (!UGameplayStatics::GetActorOfClass(this, AStadiumBuilder::StaticClass()))
+	{
+		GetWorld()->SpawnActor<AStadiumBuilder>();
+	}
 	SpawnFallbackPitchIfEmpty();
 	SpawnMatchActors();
 	EnsureLocalPlayers();
@@ -53,6 +63,7 @@ void ATouchlineGameMode::StartCpuMatch(ECpuDifficulty Difficulty, float Duration
 	RemainingClockSeconds = MatchDurationSeconds;
 	CoralScore = SkyScore = 0;
 	Stats = FMatchStats{};
+	ResetPlayersForNewMatch();
 	ResetForKickoff(ETouchlineTeam::Coral);
 }
 
@@ -66,7 +77,23 @@ void ATouchlineGameMode::StartTwoPlayerLocalMatch(float DurationSec)
 	RemainingClockSeconds = MatchDurationSeconds;
 	CoralScore = SkyScore = 0;
 	Stats = FMatchStats{};
+	ResetPlayersForNewMatch();
 	ResetForKickoff(ETouchlineTeam::Coral);
+}
+
+void ATouchlineGameMode::ResetPlayersForNewMatch()
+{
+	for (AFootballerCharacter* P : Players)
+	{
+		if (!IsValid(P)) continue;
+		P->bSentOff = false;
+		P->SetActorHiddenInGame(false);
+		P->SetActorEnableCollision(true);
+		P->YellowCards = 0;
+		P->FoulsCommitted = 0;
+		P->Stamina = 1.f;
+		P->bExhausted = false;
+	}
 }
 
 void ATouchlineGameMode::Tick(float DeltaTime)
@@ -212,6 +239,11 @@ void ATouchlineGameMode::Tick(float DeltaTime)
 				if (Opp->ChallengeCommitTimer > (Opp->Attributes.Role == EPlayerRole::GK ? 0.18f : 0.36f / TouchlinePitch::DifficultyScale(CpuDifficulty)))
 				{
 					const FVector ToBall3D = MatchBall->GetActorLocation() - Opp->GetActorLocation();
+					// Hold off when the only route is through the carrier's back; that is an automatic foul.
+					const FVector2D FromCarrier = FVector2D(Opp->GetActorLocation() - Carrier->GetActorLocation()).GetSafeNormal();
+					if (FVector2D::DotProduct(FVector2D(Carrier->GetActorForwardVector().GetSafeNormal2D()), FromCarrier) < -0.55f) continue;
+					// Square up to the ball first so the reach test is judged on a facing tackler.
+					Opp->SetActorRotation(FVector(ToBall3D.X, ToBall3D.Y, 0.f).Rotation());
 					Opp->TryTackle(false, FVector2D(ToBall3D.X, ToBall3D.Y).GetSafeNormal(), MatchBall, Players, this);
 				}
 			}
@@ -542,7 +574,16 @@ void ATouchlineGameMode::ResolveChallenge(AFootballerCharacter* Tackler, bool bS
 
 	const FVector TacklerVel = Tackler->GetVelocity();
 	const float PokeSpeed = bSlide ? 1050.f : (320.f + FMath::Min(160.f, TacklerVel.Size2D() * 0.22f));
-	const FVector LaunchVel(ToBall.X * PokeSpeed + TacklerVel.X * 0.25f, ToBall.Y * PokeSpeed + TacklerVel.Y * 0.25f, bSlide ? 140.f : 40.f);
+	FVector LaunchVel(ToBall.X * PokeSpeed + TacklerVel.X * 0.25f, ToBall.Y * PokeSpeed + TacklerVel.Y * 0.25f, bSlide ? 140.f : 40.f);
+	if (!bSlide && IsValid(BallOwner))
+	{
+		// A standing poke also knocks the ball off to one side of the carrier, so it isn't rolled straight back to them.
+		const FVector ToOwner = BallOwner->GetActorLocation() - MatchBall->GetActorLocation();
+		float Side = FMath::Sign(ToBall.X * ToOwner.Y - ToBall.Y * ToOwner.X);
+		if (Side == 0.f) Side = (Tackler->PlayerId % 2) ? 1.f : -1.f;
+		LaunchVel.X += ToBall.Y * Side * 240.f;
+		LaunchVel.Y -= ToBall.X * Side * 240.f;
+	}
 	MatchBall->ReleaseForKick(MatchBall->GetActorLocation(), LaunchVel, 0.f, false, false, Tackler, 0.09f);
 	StatusMessage = bSlide ? TEXT("SLIDE TACKLE") : TEXT("BALL CHALLENGED");
 	EmitEvent(TEXT("Tackle"), StatusMessage);
@@ -555,7 +596,8 @@ void ATouchlineGameMode::CommitFoul(AFootballerCharacter* Offender, AFootballerC
 	TeamStats.Fouls++;
 
 	const bool bStraightRed = bSlide && bFromBehind && Offender->GetVelocity().Size2D() > 740.f;
-	const bool bYellow = !bStraightRed && (bFromBehind || bSlide || Offender->FoulsCommitted >= 2);
+	const bool bYellow = !bStraightRed && ((bFromBehind && (bSlide || Offender->GetVelocity().Size2D() > 400.f))
+		|| (bSlide && FMath::FRand() < 0.55f) || Offender->FoulsCommitted >= 2);
 
 	if (bStraightRed)
 	{
@@ -651,7 +693,7 @@ void ATouchlineGameMode::StepAutoSwitching(float DeltaTime)
 
 void ATouchlineGameMode::StepPlayerSeparation(float DeltaTime)
 {
-	const float MinDist = 180.f;
+	const float MinDist = 95.f; // shoulder to shoulder
 	for (int32 i = 0; i < Players.Num(); ++i)
 	{
 		AFootballerCharacter* A = Players[i];
@@ -668,6 +710,18 @@ void ATouchlineGameMode::StepPlayerSeparation(float DeltaTime)
 				const float Push = (MinDist - D) * (1.f - FMath::Exp(-12.f * DeltaTime)) * 0.5f;
 				A->SetActorLocation(A->GetActorLocation() - Dir * Push);
 				B->SetActorLocation(B->GetActorLocation() + Dir * Push);
+
+				// Bodies colliding trade momentum; the stronger player gives up less of theirs.
+				UCharacterMovementComponent* MoveA = A->GetCharacterMovement();
+				UCharacterMovementComponent* MoveB = B->GetCharacterMovement();
+				const float Closing = FVector::DotProduct(MoveA->Velocity - MoveB->Velocity, Dir);
+				if (Closing > 0.f)
+				{
+					// Whoever has the ball braces against the challenge and gives up less speed.
+				const float ShareA = A->bHasBall ? 0.35f : (B->bHasBall ? 0.65f : 0.5f);
+					MoveA->Velocity -= Dir * Closing * 0.7f * ShareA;
+					MoveB->Velocity += Dir * Closing * 0.7f * (1.f - ShareA);
+				}
 			}
 		}
 	}

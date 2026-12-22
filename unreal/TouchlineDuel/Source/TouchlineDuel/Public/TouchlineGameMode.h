@@ -17,10 +17,17 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnMatchEventSignature, FName, Even
  * Authoritative 11v11 match orchestrator for Touchline Duel Desktop.
  * Supports Play vs CPU and 2-player local couch co-op (shared broadcast camera).
  */
+class UTouchlineAudioComponent;
+
 UCLASS()
 class TOUCHLINEDUEL_API ATouchlineGameMode : public AGameModeBase
 {
 	GENERATED_BODY()
+
+	UPROPERTY(VisibleAnywhere, Category = "Touchline|Audio")
+	TObjectPtr<UTouchlineAudioComponent> MatchAudio;
+
+	void ResetPlayersForNewMatch();
 
 public:
 	ATouchlineGameMode();
