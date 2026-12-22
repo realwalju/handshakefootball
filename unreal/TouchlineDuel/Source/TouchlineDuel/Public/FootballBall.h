@@ -30,9 +30,9 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Ball|Components")
 	TObjectPtr<UStaticMeshComponent> BallMesh;
 
-	/** Magnus lateral curve coefficient (applied orthogonal to velocity & spin Z-axis). */
+	/** Magnus lateral curve coefficient (1.0 matches SolveShotLaunchVelocity). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ball|Physics")
-	float MagnusStrength = 0.72f;
+	float MagnusStrength = 1.0f;
 
 	/** Exponential aerodynamic drag rate (1/s) while airborne. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ball|Physics")

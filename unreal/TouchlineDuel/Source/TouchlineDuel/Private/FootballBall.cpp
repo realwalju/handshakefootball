@@ -3,7 +3,9 @@
 #include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
+#include "Materials/MaterialInterface.h"
 #include "UObject/ConstructorHelpers.h"
+#include <cmath>
 
 namespace
 {
@@ -13,7 +15,7 @@ namespace
 
 	float TravelIntegral(float K, float T)
 	{
-		return -FMath::Expm1(-K * T) / K;
+		return -std::expm1(-K * T) / K;
 	}
 }
 
@@ -26,7 +28,7 @@ AFootballBall::AFootballBall()
 	CollisionSphere->SetCollisionProfileName(TEXT("PhysicsActor"));
 	CollisionSphere->SetSimulatePhysics(true);
 	CollisionSphere->SetEnableGravity(true);
-	CollisionSphere->SetLinearDamping(0.08f);
+	CollisionSphere->SetLinearDamping(0.f); // Drag is applied explicitly in UpdateFreeFlightForces to match solvers
 	CollisionSphere->SetAngularDamping(0.35f);
 	CollisionSphere->BodyInstance.bUseCCD = true;
 	CollisionSphere->SetMassOverrideInKg(NAME_None, 0.43f, true);
@@ -43,6 +45,12 @@ AFootballBall::AFootballBall()
 		// BasicShapes/Sphere has diameter 100 cm (radius 50 cm) -> scale to match BallRadiusCm
 		const float UniformScale = TouchlinePitch::BallRadiusCm / 50.f;
 		BallMesh->SetRelativeScale3D(FVector(UniformScale));
+	}
+
+	static ConstructorHelpers::FObjectFinder<UMaterialInterface> BasicMatFinder(TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+	if (BasicMatFinder.Succeeded())
+	{
+		BallMesh->SetMaterial(0, BasicMatFinder.Object);
 	}
 }
 
@@ -312,7 +320,8 @@ FVector AFootballBall::SolveShotLaunchVelocity(
 	float Flight = FMath::Clamp(
 		-FMath::Loge(FMath::Max(0.03f, 1.f - Distance * Drag / FMath::Max(1200.f, DesiredSpeedCm))) / Drag,
 		0.08f, 3.6f);
-	float Vz = (TargetHeightCm + 0.5f * GravityCm * Flight * Flight) / Flight;
+	const float RelTargetZ = TargetHeightCm - (Origin.Z - TouchlinePitch::BallRadiusCm);
+	float Vz = (RelTargetZ + 0.5f * GravityCm * Flight * Flight) / Flight;
 	float Deflection = 0.f;
 
 	for (int32 Iter = 0; Iter < 3; ++Iter)
@@ -320,10 +329,10 @@ FVector AFootballBall::SolveShotLaunchVelocity(
 		const float Arc = CurlSpin * TravelIntegral(0.42f, Flight);
 		const float SimX = DesiredSpeedCm * TravelIntegral(Drag, Flight) * FMath::Cos(Arc * 0.5f);
 		const float SimY = DesiredSpeedCm * TravelIntegral(Drag, Flight) * FMath::Sin(Arc * 0.5f);
-		const float SimD = FMath::Max(1.f, FMath::Hypot(SimX, SimY));
+		const float SimD = FMath::Max(1.f, std::hypot(SimX, SimY));
 		Deflection = FMath::Atan2(SimY, SimX);
 		Flight = FMath::Clamp(Flight * (Distance / SimD), 0.08f, 3.6f);
-		Vz = (TargetHeightCm + 0.5f * GravityCm * Flight * Flight) / Flight;
+		Vz = (RelTargetZ + 0.5f * GravityCm * Flight * Flight) / Flight;
 	}
 
 	const float LaunchAngle = ChordAngle - Deflection;

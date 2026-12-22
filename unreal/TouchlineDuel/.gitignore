@@ -5,6 +5,7 @@ Saved/
 .vs/
 .vsconfig
 *.sln
+*.slnx
 *.suo
 *.opensdf
 *.sdf

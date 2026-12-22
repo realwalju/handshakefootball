@@ -4,13 +4,15 @@
 #include "FootballerCharacter.h"
 #include "BroadcastCameraActor.h"
 #include "TeamTacticalCoordinator.h"
-#include "TouchlineDuel.h"
+#include "../TouchlineDuel.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/World.h"
 #include "Kismet/GameplayStatics.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Materials/MaterialInterface.h"
+#include <cfloat>
 
 ATouchlineGameMode::ATouchlineGameMode()
 {
@@ -109,9 +111,9 @@ void ATouchlineGameMode::Tick(float DeltaTime)
 		return;
 	}
 
-	if (AFootballerCharacter* Owner = MatchBall->OwnerPlayer)
+	if (AFootballerCharacter* BallOwner = MatchBall->OwnerPlayer)
 	{
-		Stats.ForTeam(Owner->Team).PossessionTime += Dt;
+		Stats.ForTeam(BallOwner->Team).PossessionTime += Dt;
 	}
 
 	StepAutoSwitching(Dt);
@@ -192,10 +194,13 @@ void ATouchlineGameMode::Tick(float DeltaTime)
 			}
 		}
 
-		// AI pressing tackle when close enough
+		// AI pressing tackle when close enough (never auto-tackle for a human-controlled outfield defender)
 		for (AFootballerCharacter* Opp : Players)
 		{
 			if (!IsValid(Opp) || Opp->bSentOff || Opp->Team == Carrier->Team || Opp->ActionCooldown > 0.f || Opp->TackleCooldown > 0.f) continue;
+			const int32 OppTeamIdx = TouchlinePitch::TeamIndex(Opp->Team);
+			const bool bHumanControlled = !bTeamIsBot[OppTeamIdx] && Opp == GetSelectedPlayer(Opp->Team) && Opp->Attributes.Role != EPlayerRole::GK;
+			if (bHumanControlled) continue;
 			const FTeamTacticalContext& OppCtx = TacticalCoordinator->GetContext(Opp->Team);
 			const bool bIsPresser = (Opp == OppCtx.Presser || Opp->Attributes.Role == EPlayerRole::GK);
 			if (!bIsPresser) continue;
@@ -232,6 +237,7 @@ void ATouchlineGameMode::SpawnFallbackPitchIfEmpty()
 
 	UStaticMesh* CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
 	if (!CubeMesh) return;
+	UMaterialInterface* BasicMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
 
 	// Pitch surface (105m x 68m + runnable apron)
 	AStaticMeshActor* Turf = GetWorld()->SpawnActor<AStaticMeshActor>(FVector(0.f, 0.f, -50.f), FRotator::ZeroRotator);
@@ -240,9 +246,9 @@ void ATouchlineGameMode::SpawnFallbackPitchIfEmpty()
 		Turf->Tags.Add(TEXT("TouchlinePitch"));
 		Turf->GetStaticMeshComponent()->SetStaticMesh(CubeMesh);
 		Turf->GetStaticMeshComponent()->SetWorldScale3D(FVector(115.f, 78.f, 1.f));
-		if (UMaterialInterface* Mat = Turf->GetStaticMeshComponent()->GetMaterial(0))
+		if (BasicMat)
 		{
-			UMaterialInstanceDynamic* Dyn = UMaterialInstanceDynamic::Create(Mat, Turf);
+			UMaterialInstanceDynamic* Dyn = UMaterialInstanceDynamic::Create(BasicMat, Turf);
 			Dyn->SetVectorParameterValue(TEXT("Color"), FLinearColor(0.11f, 0.34f, 0.15f));
 			Dyn->SetVectorParameterValue(TEXT("BaseColor"), FLinearColor(0.11f, 0.34f, 0.15f));
 			Turf->GetStaticMeshComponent()->SetMaterial(0, Dyn);
@@ -257,6 +263,12 @@ void ATouchlineGameMode::SpawnFallbackPitchIfEmpty()
 		{
 			Post->GetStaticMeshComponent()->SetStaticMesh(CubeMesh);
 			Post->GetStaticMeshComponent()->SetWorldScale3D(Scale);
+			if (BasicMat)
+			{
+				UMaterialInstanceDynamic* Dyn = UMaterialInstanceDynamic::Create(BasicMat, Post);
+				Dyn->SetVectorParameterValue(TEXT("Color"), FLinearColor(0.95f, 0.95f, 0.95f));
+				Post->GetStaticMeshComponent()->SetMaterial(0, Dyn);
+			}
 		}
 	};
 
@@ -491,9 +503,9 @@ void ATouchlineGameMode::HandlePlayerRightStickFlick(ETouchlineTeam Team, const 
 void ATouchlineGameMode::ResolveChallenge(AFootballerCharacter* Tackler, bool bSlide)
 {
 	if (!IsValid(Tackler) || !MatchBall) return;
-	AFootballerCharacter* Owner = MatchBall->OwnerPlayer;
-	if (IsValid(Owner) && Owner->Team == Tackler->Team) return;
-	if (MatchBall->PickupLockTimer > 0.f || (!IsValid(Owner) && !bSlide) || MatchBall->GetBallHeightAboveTurf() > 50.f) return;
+	AFootballerCharacter* BallOwner = MatchBall->OwnerPlayer;
+	if (IsValid(BallOwner) && BallOwner->Team == Tackler->Team) return;
+	if (MatchBall->PickupLockTimer > 0.f || (!IsValid(BallOwner) && !bSlide) || MatchBall->GetBallHeightAboveTurf() > 50.f) return;
 
 	const FVector DeltaBall = MatchBall->GetActorLocation() - Tackler->GetActorLocation();
 	const FVector2D ToBall = FVector2D(DeltaBall.X, DeltaBall.Y).GetSafeNormal();
@@ -509,23 +521,23 @@ void ATouchlineGameMode::ResolveChallenge(AFootballerCharacter* Tackler, bool bS
 		return FVector2D::DotProduct(FVector2D(VictimFwd.X, VictimFwd.Y), Offset) < -0.55f;
 	};
 
-	if (IsValid(Owner) && FVector::Dist2D(Tackler->GetActorLocation(), Owner->GetActorLocation()) < (bSlide ? 230.f : 170.f) && (IsFromBehind(Owner) || !bReach))
+	if (IsValid(BallOwner) && FVector::Dist2D(Tackler->GetActorLocation(), BallOwner->GetActorLocation()) < (bSlide ? 230.f : 170.f) && (IsFromBehind(BallOwner) || !bReach))
 	{
 		Tackler->ActiveLungeTime = 0.f;
-		CommitFoul(Tackler, Owner, bSlide, IsFromBehind(Owner));
+		CommitFoul(Tackler, BallOwner, bSlide, IsFromBehind(BallOwner));
 		return;
 	}
 
-	if (!bReach || (IsValid(Owner) && IsFromBehind(Owner))) return;
+	if (!bReach || (IsValid(BallOwner) && IsFromBehind(BallOwner))) return;
 
 	Tackler->ActiveLungeTime = 0.f;
-	if (IsValid(Owner))
+	if (IsValid(BallOwner))
 	{
 		Stats.ForTeam(Tackler->Team).Tackles++;
-		Owner->DispossessedCooldown = 0.25f;
-		Owner->ActionCooldown = 0.38f;
-		Owner->ControlSettlingTime = 0.f;
-		Owner->QueuedAction.bValid = false;
+		BallOwner->DispossessedCooldown = 0.25f;
+		BallOwner->ActionCooldown = 0.38f;
+		BallOwner->ControlSettlingTime = 0.f;
+		BallOwner->QueuedAction.bValid = false;
 	}
 
 	const FVector TacklerVel = Tackler->GetVelocity();
@@ -583,7 +595,7 @@ void ATouchlineGameMode::StepAutoSwitching(float DeltaTime)
 {
 	const FVector BallLoc = MatchBall->GetActorLocation();
 	const FVector BallVel = MatchBall->GetBallVelocity();
-	const AFootballerCharacter* Owner = MatchBall->OwnerPlayer;
+	const AFootballerCharacter* BallOwner = MatchBall->OwnerPlayer;
 
 	for (int32 TeamIdx = 0; TeamIdx < 2; ++TeamIdx)
 	{
@@ -594,7 +606,7 @@ void ATouchlineGameMode::StepAutoSwitching(float DeltaTime)
 		AFootballerCharacter* Sel = GetSelectedPlayer(Team);
 		if (!IsValid(Sel)) continue;
 
-		if (!IsValid(Owner) && !MatchBall->bHasActivePass)
+		if (!IsValid(BallOwner) && !MatchBall->bHasActivePass)
 		{
 			AFootballerCharacter* Best = TacticalCoordinator->FindBestDefenderForSwitch(Team, nullptr, FVector2D::ZeroVector, Players, MatchBall, Sel);
 			const FVector2D PredXY(BallLoc.X + BallVel.X * 0.25f, BallLoc.Y + BallVel.Y * 0.25f);
@@ -605,9 +617,25 @@ void ATouchlineGameMode::StepAutoSwitching(float DeltaTime)
 				SwitchLockTimer[TeamIdx] = 0.22f;
 			}
 		}
-		else if (IsValid(Owner) && Owner->Team != Team)
+		else if (!IsValid(BallOwner) && MatchBall->bHasActivePass && MatchBall->PassTeam != Team)
 		{
-			const bool bBehind = Team == ETouchlineTeam::Sky ? (Sel->GetActorLocation().X < Owner->GetActorLocation().X - 180.f) : (Sel->GetActorLocation().X > Owner->GetActorLocation().X + 180.f);
+			AFootballerCharacter* Best = TacticalCoordinator->FindBestDefenderForSwitch(Team, nullptr, FVector2D::ZeroVector, Players, MatchBall, Sel);
+			const FVector2D InterceptXY = MatchBall->bPassIsLob
+				? FMath::Lerp(FVector2D(BallLoc.X, BallLoc.Y), FVector2D(MatchBall->PassTargetLocation.X, MatchBall->PassTargetLocation.Y), 0.5f)
+				: FVector2D(
+					FMath::Clamp(BallLoc.X + BallVel.X * 0.3f, -TouchlinePitch::HalfLengthCm + 200.f, TouchlinePitch::HalfLengthCm - 200.f),
+					FMath::Clamp(BallLoc.Y + BallVel.Y * 0.3f, -TouchlinePitch::HalfWidthCm + 200.f, TouchlinePitch::HalfWidthCm - 200.f));
+			const float SelDist = FVector2D::Distance(FVector2D(Sel->GetActorLocation().X, Sel->GetActorLocation().Y), InterceptXY);
+			const float BestDist = Best ? FVector2D::Distance(FVector2D(Best->GetActorLocation().X, Best->GetActorLocation().Y), InterceptXY) : FLT_MAX;
+			if (Best && Best != Sel && (BestDist + 460.f < SelDist || (MatchBall->bPassIsLob && SelDist > 950.f)))
+			{
+				SetSelectedPlayer(Team, Best);
+				SwitchLockTimer[TeamIdx] = 0.28f;
+			}
+		}
+		else if (IsValid(BallOwner) && BallOwner->Team != Team)
+		{
+			const bool bBehind = Team == ETouchlineTeam::Sky ? (Sel->GetActorLocation().X < BallOwner->GetActorLocation().X - 180.f) : (Sel->GetActorLocation().X > BallOwner->GetActorLocation().X + 180.f);
 			if (FVector::Dist2D(Sel->GetActorLocation(), BallLoc) > 780.f && (bBehind || FVector::Dist2D(Sel->GetActorLocation(), BallLoc) > 1750.f))
 			{
 				AFootballerCharacter* Best = TacticalCoordinator->FindBestDefenderForSwitch(Team, nullptr, FVector2D::ZeroVector, Players, MatchBall, Sel);

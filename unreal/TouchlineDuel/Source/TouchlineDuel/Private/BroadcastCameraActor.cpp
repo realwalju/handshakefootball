@@ -2,6 +2,7 @@
 #include "FootballBall.h"
 #include "FootballerCharacter.h"
 #include "Camera/CameraComponent.h"
+#include <cmath>
 
 ABroadcastCameraActor::ABroadcastCameraActor()
 {
@@ -84,7 +85,7 @@ void ABroadcastCameraActor::UpdateCameraTransform(float DeltaTime, bool bSnap)
 
 	const float Spread = FMath::Max(FMath::Abs(BallPos.X - AnchorPos.X) / 1.6f, FMath::Abs(BallPos.Y - AnchorPos.Y));
 	const float RawDist = FMath::Max(3800.f, Spread * 2.f + 2800.f);
-	const float DesiredDist = 3800.f + 1300.f * FMath::Tanh((RawDist - 3800.f) / 2000.f);
+	const float DesiredDist = 3800.f + 1300.f * std::tanh((RawDist - 3800.f) / 2000.f);
 
 	const FVector MotionVel = IsValid(TrackedBall) ? TrackedBall->GetBallVelocity() : FVector::ZeroVector;
 	const FVector DesiredLook(

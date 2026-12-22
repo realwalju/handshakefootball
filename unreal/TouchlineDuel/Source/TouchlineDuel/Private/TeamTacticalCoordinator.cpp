@@ -2,6 +2,7 @@
 #include "FootballerCharacter.h"
 #include "FootballBall.h"
 #include "TouchlineGameMode.h"
+#include <cfloat>
 
 namespace
 {

@@ -114,11 +114,6 @@ void ATouchlinePlayerController::PlayerTick(float DeltaTime)
 
 void ATouchlinePlayerController::EnsureRuntimeInputAssets()
 {
-	if (DefaultMappingContext && MoveAction)
-	{
-		return;
-	}
-
 	auto MakeAction = [&](const TCHAR* Name, EInputActionValueType Type) -> UInputAction*
 	{
 		UInputAction* Action = NewObject<UInputAction>(this, Name);
@@ -139,7 +134,9 @@ void ATouchlinePlayerController::EnsureRuntimeInputAssets()
 	if (!SlideOrFeintAction)  SlideOrFeintAction = MakeAction(TEXT("IA_TouchlineSlideFeint"), EInputActionValueType::Boolean);
 	if (!ToggleCameraAction)  ToggleCameraAction = MakeAction(TEXT("IA_TouchlineToggleCamera"), EInputActionValueType::Boolean);
 
-	if (!DefaultMappingContext)
+	// Wait until LocalPlayer exists before building key mappings so Player 2 does not inherit Player 1 keyboard keys.
+	ULocalPlayer* LP = GetLocalPlayer();
+	if (!DefaultMappingContext && LP)
 	{
 		DefaultMappingContext = NewObject<UInputMappingContext>(this, TEXT("IMC_TouchlineRuntime"));
 
@@ -184,8 +181,7 @@ void ATouchlinePlayerController::EnsureRuntimeInputAssets()
 		DefaultMappingContext->MapKey(ToggleCameraAction, EKeys::Gamepad_Special_Right);   // Start / Options
 
 		// Keyboard bindings for Player 0 (matches README.md table)
-		const int32 ControllerId = GetLocalPlayer() ? GetLocalPlayer()->GetControllerId() : 0;
-		if (ControllerId == 0)
+		if (LP->GetControllerId() == 0)
 		{
 			AddAxis2DKey(MoveAction, EKeys::D, false, false, false);
 			AddAxis2DKey(MoveAction, EKeys::A, false, true, false);

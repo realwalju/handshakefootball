@@ -10,6 +10,7 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
 #include "UObject/ConstructorHelpers.h"
+#include <cmath>
 
 AFootballerCharacter::AFootballerCharacter()
 {
@@ -51,6 +52,13 @@ AFootballerCharacter::AFootballerCharacter()
 	if (CylinderFinder.Succeeded())
 	{
 		SelectionRingMesh->SetStaticMesh(CylinderFinder.Object);
+	}
+
+	static ConstructorHelpers::FObjectFinder<UMaterialInterface> BasicMatFinder(TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+	if (BasicMatFinder.Succeeded())
+	{
+		PlaceholderBodyMesh->SetMaterial(0, BasicMatFinder.Object);
+		SelectionRingMesh->SetMaterial(0, BasicMatFinder.Object);
 	}
 }
 
@@ -419,7 +427,7 @@ bool AFootballerCharacter::TryExecuteKick(
 
 		FVector2D KickDir = (TargetXY - FVector2D(Origin.X, Origin.Y)).GetSafeNormal();
 		const float DistCm = FVector2D::Distance(FVector2D(Origin.X, Origin.Y), TargetXY);
-		const float DragTravel = -FMath::Expm1(-0.12f * FlightT) / 0.12f;
+		const float DragTravel = -std::expm1(-0.12f * FlightT) / 0.12f;
 		const float SpeedCm = DistCm / FMath::Max(0.1f, DragTravel);
 		const float TargetHeightCm = bIsCross ? 170.f : 40.f;
 		const float Vz = (TargetHeightCm + 0.5f * 980.f * FlightT * FlightT) / FlightT;
@@ -427,6 +435,10 @@ bool AFootballerCharacter::TryExecuteKick(
 		if (bIsCross)
 		{
 			CurlSpin = (PlayerPos.Y < 0.f ? 1.f : -1.f) * Sign * 0.24f;
+			const float WindAngle = -CurlSpin * (-std::expm1(-0.42f * FlightT) / 0.42f) * 0.52f;
+			const float CosW = FMath::Cos(WindAngle);
+			const float SinW = FMath::Sin(WindAngle);
+			KickDir = FVector2D(KickDir.X * CosW - KickDir.Y * SinW, KickDir.X * SinW + KickDir.Y * CosW);
 		}
 
 		LaunchVel = FVector(KickDir.X * SpeedCm, KickDir.Y * SpeedCm, Vz);
@@ -446,18 +458,53 @@ bool AFootballerCharacter::TryExecuteKick(
 	else // EKickKind::Shoot
 	{
 		const float AttackGoalX = TouchlinePitch::AttackGoalX(Team);
-		const float NormalizedAimY = FMath::Clamp(AimWorldDir.Y, -1.f, 1.f);
+		float NormalizedAimY = FMath::Clamp(AimWorldDir.Y, -1.f, 1.f);
+		if (bFinesseModifier && FMath::Abs(NormalizedAimY) < 0.12f)
+		{
+			if (FMath::Abs(Origin.Y) > 250.f)
+			{
+				NormalizedAimY = FMath::Sign(-Origin.Y) * 0.78f;
+			}
+			else
+			{
+				const AFootballerCharacter* OppKeeper = nullptr;
+				for (const AFootballerCharacter* Q : AllPlayers)
+				{
+					if (IsValid(Q) && Q->Team != Team && Q->Attributes.Role == EPlayerRole::GK) { OppKeeper = Q; break; }
+				}
+				NormalizedAimY = (OppKeeper && OppKeeper->GetActorLocation().Y < 0.f) ? 0.78f : -0.78f;
+			}
+		}
 		const float TargetY = NormalizedAimY * 310.f;
 		const float SpeedCm = (TouchlinePitch::ShotMinSpeedCm + Power * (TouchlinePitch::ShotMaxSpeedCm - TouchlinePitch::ShotMinSpeedCm)) * (bFinesseModifier ? 0.92f : 1.f);
+		const float FlankY = FMath::Abs(Origin.Y);
+		const float Flank = FMath::Clamp((FlankY - 350.f) / 1450.f, 0.f, 1.f);
 
 		if (bFinesseModifier)
 		{
-			const float FlankY = FMath::Abs(Origin.Y);
-			CurlSpin = (FlankY > 250.f ? -Sign * FMath::Sign(-Origin.Y) : -Sign * (NormalizedAimY >= 0.f ? 1.f : -1.f)) * (0.64f + Power * 0.26f);
+			if (FlankY > 250.f)
+			{
+				const float Inward = -Sign * FMath::Sign(-Origin.Y);
+				const bool bNearPull = NormalizedAimY * (-Origin.Y) < -0.45f;
+				CurlSpin = (bNearPull ? -Inward : Inward) * (0.64f + Power * 0.28f);
+			}
+			else
+			{
+				CurlSpin = -Sign * (NormalizedAimY >= 0.f ? 1.f : -1.f) * (0.62f + Power * 0.26f);
+			}
 		}
 		else if (Power < 0.94f)
 		{
-			CurlSpin = Sign * NormalizedAimY * 0.34f * (1.f - Power);
+			if (FlankY > 350.f)
+			{
+				const float Inward = -Sign * FMath::Sign(-Origin.Y);
+				const bool bNearPull = NormalizedAimY * (-Origin.Y) < -0.35f;
+				CurlSpin = (bNearPull ? -Inward : Inward) * (0.24f + Flank * 0.26f) * (1.f - 0.45f * Power);
+			}
+			else
+			{
+				CurlSpin = Sign * NormalizedAimY * 0.34f * (1.f - Power);
+			}
 		}
 
 		const float TargetHeightCm = bFinesseModifier
