@@ -5,12 +5,21 @@ const lerp=(a,b,t)=>a+(b-a)*t;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const dist = (a,b) => Math.hypot(a.x-b.x,a.y-b.y);
 const unit = (x,y) => {const d=Math.hypot(x,y)||1;return [x/d,y/d];};
-// Aerial ball: 9.8 m/s^2 at ten units per metre, less drag in the air than rolling.
-const GRAVITY=98,AIR_DRAG=.12,GROUND_DRAG=.48,FOOT_REACH=15,HEAD_REACH=25,KEEPER_REACH=27;
+const GRAVITY=98,GROUND_DRAG=.48,FOOT_REACH=15,HEAD_REACH=25,KEEPER_REACH=27;
+// Air resistance grows with the square of speed, as on a real ball: about 7 m/s^2 at 25 m/s.
+const AIR_DRAG=.00115;
+const airDistance=(speed,t)=>Math.log1p(AIR_DRAG*speed*t)/AIR_DRAG;
+const airTime=(distance,speed)=>Math.expm1(AIR_DRAG*distance)/(AIR_DRAG*speed);
+const airSpeed=(distance,t)=>Math.expm1(AIR_DRAG*distance)/(AIR_DRAG*t);
+// What a foot can do. A kick never gets extra pace or height to reach its target: from too far out it drops short.
+const SHOT_LOFT=.35,LOFT_MAX=290;
+// Heading change per second at full spin, so a finesse shot bends a couple of metres over twenty.
+const CURL=.32;
 // Ground resistance combines a rolling force with speed-dependent drag.
 // Use the same distance law for aiming, receiver prediction and ball travel.
 const ROLL=10, OFFSET=ROLL/GROUND_DRAG;
 const travel=(k,t)=>-Math.expm1(-k*t)/k;
+const bend=(spin,t)=>spin*CURL*travel(.42,t);
 function rollDistance(speed,t){
   t=Math.min(t,Math.log1p(speed/OFFSET)/GROUND_DRAG);
   return (speed+OFFSET)*travel(GROUND_DRAG,t)-OFFSET*t;
@@ -24,7 +33,7 @@ export function advanceBall(b,dt){
     if(b.z<=0&&b.vz<=0){
       const speed=Math.hypot(b.vx,b.vy),stopT=Math.log1p(speed/OFFSET)/GROUND_DRAG,t=Math.min(dt,stopT);
       if(t>1e-8){
-        const spin=speed>28?(b.spin||0):0,arc=spin*travel(2.4,t);
+        const spin=speed>28?(b.spin||0):0,arc=spin*CURL*travel(2.4,t);
         const c=Math.cos(arc/2),s=Math.sin(arc/2),scale=rollDistance(speed,t)/(speed||1);
         const rx=b.vx*c-b.vy*s,ry=b.vx*s+b.vy*c;
         b.x+=rx*scale;b.y+=ry*scale;
@@ -37,10 +46,11 @@ export function advanceBall(b,dt){
       b.z=b.vz=0;return;
     }
     const land=(b.vz+Math.sqrt(b.vz*b.vz+2*GRAVITY*b.z))/GRAVITY;
-    const t=Math.min(land,dt),arc=(b.spin||0)*travel(.42,t);
+    const t=Math.min(land,dt),arc=bend(b.spin||0,t),speed=Math.hypot(b.vx,b.vy);
     const c=Math.cos(arc/2),s=Math.sin(arc/2),vx=b.vx*c-b.vy*s,vy=b.vx*s+b.vy*c;
-    b.x+=vx*travel(AIR_DRAG,t);b.y+=vy*travel(AIR_DRAG,t);
-    b.vx=(vx*c-vy*s)*Math.exp(-AIR_DRAG*t);b.vy=(vx*s+vy*c)*Math.exp(-AIR_DRAG*t);
+    const reach=airDistance(speed,t)/(speed||1),slow=1/(1+AIR_DRAG*speed*t);
+    b.x+=vx*reach;b.y+=vy*reach;
+    b.vx=(vx*c-vy*s)*slow;b.vy=(vx*s+vy*c)*slow;
     b.spin=(b.spin||0)*Math.exp(-.42*t);
     b.z=Math.max(0,b.z+b.vz*t-GRAVITY*t*t/2);b.vz-=GRAVITY*t;dt-=t;
     if(t===land){
@@ -262,26 +272,25 @@ function computeShotSpin(g, p, origin, goalY, power, modifier) {
   return sign * aimY * 0.34 * (1 - power);
 }
 
-function solveShotLaunch(origin, goalTarget, speed, spin, height) {
+function solveShotLaunch(origin, goalTarget, power, spin, height) {
   const chordDx = goalTarget.x - origin.x, chordDy = goalTarget.y - origin.y;
   const d = Math.max(10, Math.hypot(chordDx, chordDy));
-  const chordAngle = Math.atan2(chordDy, chordDx);
-  let flight = clamp(-Math.log(Math.max(0.03, 1 - d * AIR_DRAG / Math.max(120, speed))) / AIR_DRAG, 0.08, 3.6);
-  let vz = (height + GRAVITY * flight * flight / 2) / flight;
-  let deflect = 0;
-  for (let iter = 0; iter < 3; iter++) {
+  let speed = power, vz = 0, flight = 0, deflect = 0;
+  for (let iter = 0; iter < 4; iter++) {
+    flight = airTime(d, speed);
+    const loft = Math.min(SHOT_LOFT, Math.atan2((height + GRAVITY * flight * flight / 2) / flight, speed));
+    speed = power * Math.cos(loft); vz = power * Math.sin(loft);
     const sim = { x: 0, y: 0, z: 0.5, vx: speed, vy: 0, vz, spin };
     advanceBall(sim, flight);
-    const simD = Math.hypot(sim.x, sim.y) || 1;
     deflect = Math.atan2(sim.y, sim.x);
-    flight = clamp(flight * (d / simD), 0.08, 3.6);
-    vz = (height + GRAVITY * flight * flight / 2) / flight;
   }
-  const launchAngle = chordAngle - deflect;
+  const landing = (vz + Math.sqrt(vz * vz + GRAVITY)) / GRAVITY, reaches = landing >= flight;
+  flight = Math.min(flight, landing);
+  const launchAngle = Math.atan2(chordDy, chordDx) - deflect;
   const dx = Math.cos(launchAngle), dy = Math.sin(launchAngle);
   const check = { x: origin.x, y: origin.y, z: 0.5, vx: dx * speed, vy: dy * speed, vz, spin };
   advanceBall(check, flight);
-  return { dx, dy, vz, flight, endY: check.y, endZ: check.z };
+  return { dx, dy, speed, vz, flight, reaches, endY: check.y, endZ: check.z };
 }
 
 function computeShotParams(g, p, origin, aimY, power, modifier) {
@@ -295,13 +304,12 @@ function computeShotParams(g, p, origin, aimY, power, modifier) {
     }
   }
   const goalY = H / 2 + effectiveAimY * 31;
-  const speed = (PACE.shotMin + power * (PACE.shotMax - PACE.shotMin)) * (modifier ? 0.92 : 1);
+  const struck = (PACE.shotMin + power * (PACE.shotMax - PACE.shotMin)) * (modifier ? 0.92 : 1);
   const spin = computeShotSpin(g, p, origin, goalY, power, modifier);
   const height = modifier
     ? clamp(3.5 + power * 13.5 + Math.max(0, power - 0.92) * 85 + (noise(elapsed(g), p.id) - 0.5) * 4 * (1.5 - skill(g, team)), 2, 32)
     : clamp(3 + power * 13 + Math.max(0, power - 0.85) * 110 + (noise(elapsed(g), p.id) - 0.5) * 6 * (1.6 - skill(g, team)), 1, 60);
-  const { dx, dy, vz, flight, endY, endZ } = solveShotLaunch(origin, { x: goalX, y: goalY }, speed, spin, height);
-  return { dx, dy, speed, vz, spin, height, flight, goalX, goalY, endY, endZ };
+  return { ...solveShotLaunch(origin, { x: goalX, y: goalY }, struck, spin, height), spin };
 }
 
 export function shotPreview(g, p, aimY = 0, power = 0.65, modifier = false) {
@@ -315,7 +323,7 @@ export function shotPreview(g, p, aimY = 0, power = 0.65, modifier = false) {
     const aimOffset = clamp(g.setPiece.aimY || aimY, -1, 1) * 32;
     const [dx, dy] = unit(goalX - origin.x, (H / 2 + aimOffset) - origin.y);
     const spd = lerp(245, 340, power), d = Math.hypot(goalX - origin.x, (H / 2 + aimOffset) - origin.y);
-    flight = d / spd;
+    flight = airTime(d, spd);
     const targetH = power < 0.3 ? 3 : power <= 0.9 ? 4 + ((power - 0.3) / 0.6) * 18 : 23 + (power - 0.9) * 95;
     const spin = modifier ? -sign * Math.sign(aimOffset || 1) * 0.45 : 0;
     sim = { x: origin.x, y: origin.y, z: 0.5, vx: dx * spd, vy: dy * spd, vz: (targetH + GRAVITY * flight * flight / 2) / flight, spin };
@@ -425,18 +433,18 @@ export function action(g,team,kind,aimX=0,aimY=0,power=.55,modifier=false) {
     const sign=team?-1:1,attackX=team?0:W;
     const target=findPassTarget(g,p,kind,dx,dy,power,flagged);if(!target)return false;
     const cross=Math.abs(p.y-H/2)>140&&Math.abs(p.x-attackX)<400&&Math.abs(target.x-attackX)<210&&Math.abs(target.y-H/2)<175;
-    const T=clamp(.85+dist(p,target)/430+(.55-power)*.16,1,2.1);
+    const T=clamp(.85+dist(p,target)/(cross?470:260)+(.55-power)*.16,1,3);
     let tx=target.x+target.vx*T*.6+(cross?sign*14:sign*Math.max(0,sign*target.vx)*.3),ty=target.y+target.vy*T*.6;
     const bodyAlignment=clamp(p.fx*dx+p.fy*dy,-1,1),error=(1-bodyAlignment)*Math.hypot(p.vx,p.vy)*.06+(1-(p.control??.86))*25;
     tx+=Math.cos(p.id*1.3+elapsed(g)*.9)*error*.5;ty+=Math.sin(p.id*2.17+elapsed(g)*.7)*error;
     tx=clamp(tx,20,W-20);ty=clamp(ty,20,H-20);[dx,dy]=unit(tx-origin.x,ty-origin.y);
-    speed=Math.hypot(tx-origin.x,ty-origin.y)/travel(AIR_DRAG,T);
+    vz=((cross?17:4)+GRAVITY*T*T/2)/T;
+    speed=Math.min(airSpeed(Math.hypot(tx-origin.x,ty-origin.y),T),Math.sqrt(LOFT_MAX**2-vz*vz));
     if(cross){
       spin=(p.y<H/2?1:-1)*sign*.24;
-      const wind=-spin*travel(.42,T)*.52;
+      const wind=-bend(spin,T)*.52;
       [dx,dy]=[dx*Math.cos(wind)-dy*Math.sin(wind),dx*Math.sin(wind)+dy*Math.cos(wind)];
     }
-    vz=((cross?17:4)+GRAVITY*T*T/2)/T;
     g.pass={team,from:p.id,to:target.id,x:tx,y:ty,through:false,lob:true,cross,time:T+1.6};
     p.runTime=3.6;p.runX=clamp(p.x+sign*90,40,W-40);p.runY=clamp(p.y+(p.y<H/2?38:-38),45,H-45);p.planTime=0;
     g.message=cross?'CROSS':'LOFTED PASS';kickPower=.45;
@@ -448,7 +456,7 @@ export function action(g,team,kind,aimX=0,aimY=0,power=.55,modifier=false) {
     dx=params.dx;dy=params.dy;speed=params.speed;spin=params.spin;vz=params.vz;
     g.message=modifier?'FINESSE SHOT':Math.abs(spin)>=.2?'CURLED SHOT':'SHOT';
     kickPower=.55+power*.45;
-    if(g.stats){g.stats.shots[team]++;if(Math.abs(params.endY-H/2)<GOAL_HALF&&params.endZ<CROSSBAR)g.stats.onTarget[team]++;}
+    if(g.stats){g.stats.shots[team]++;if(params.reaches&&Math.abs(params.endY-H/2)<GOAL_HALF&&params.endZ<CROSSBAR)g.stats.onTarget[team]++;}
     if(penalty)startPenaltyKick(g,team);
   }else return false;
   if(g.pass){
@@ -648,7 +656,7 @@ function header(g,p,x,y,z){
     // Head it down toward the side of the goal the keeper is not covering.
     const keeper=g.players[(1-p.team)*11],aimY=H/2+(keeper.y<H/2?1:-1)*(14+noise(t,p.id)*16)+(noise(p.id,t)-.5)*30*(1.4-(p.awareness??.9));
     [dx,dy]=unit(goalX-x,aimY-y);speed=150+(p.awareness??.9)*55;
-    const flight=Math.abs(goalX-x)/Math.max(1,Math.abs(dx*speed));vz=(4+noise(t*3,p.id)*10-z+GRAVITY*flight*flight/2)/Math.max(.15,flight);
+    const flight=airTime(Math.hypot(goalX-x,aimY-y),speed);vz=(4+noise(t*3,p.id)*10-z+GRAVITY*flight*flight/2)/Math.max(.15,flight);
     b.shot=true;
   }else{
     // Clear it away from goal, or nod it on toward the attack.
@@ -675,8 +683,7 @@ function keeperDive(g,p){
   const b=g.ball;if(!b.shot||b.owner!==null||p.diveTime>0)return;
   const goalX=p.team?W:0;if(p.team?b.vx<=0:b.vx>=0)return;
   const t=(goalX-b.x)/b.vx;if(t<=0||t>.455)return;
-  const flight=-Math.log1p(-AIR_DRAG*t)/AIR_DRAG;
-  const forecast={...b};advanceBall(forecast,flight);
+  const speed=Math.hypot(b.vx,b.vy),forecast={...b};advanceBall(forecast,airTime(speed*t,speed));
   const {y,z}=forecast,level=skill(g,p.team);
   if(z>CROSSBAR+4||Math.abs(y-H/2)>GOAL_HALF+12||Math.abs(y-p.y)<10)return;
   p.diveY=clamp(y+(noise(elapsed(g),p.id)-.5)*(1.3-level)*24,H/2-GOAL_HALF-6,H/2+GOAL_HALF+6);
@@ -978,7 +985,7 @@ function executeSetPiece(g, kind, aimX, aimY, power, modifier) {
     const tx = target ? target.x : sp.targetX, ty = target ? target.y : sp.targetY;
     const [tdx, tdy] = unit(tx - p.x, ty - p.y), d = Math.hypot(tx - p.x, ty - p.y);
     const T = clamp(0.45 + d / 260, 0.48, 1.15);
-    const spd = clamp((d-8)/travel(AIR_DRAG,T), 40, 225);
+    const spd = clamp(airSpeed(d-8,T), 40, 225);
     const vz = ((kind === 'lob' ? -4 : -15) + GRAVITY * T * T / 2) / T;
     b.offside=[];b.directRestart=false;
     b.owner = null; b.x = p.x + tdx * 8; b.y = p.y + tdy * 8; b.z = 17.5;
@@ -998,11 +1005,11 @@ function executeSetPiece(g, kind, aimX, aimY, power, modifier) {
       g.message = 'SHORT CORNER';
     } else {
       const tx = sp.targetX, ty = sp.targetY, [dx, dy] = unit(tx - b.x, ty - b.y), d = Math.hypot(tx - b.x, ty - b.y);
-      const T = clamp(0.85 + d / 340 - power * 0.25, 0.72, 1.45);
-      const spd = d * AIR_DRAG / (1 - Math.exp(-AIR_DRAG * T)), vz = (16 + GRAVITY * T * T / 2) / T;
+      const T = clamp(0.85 + d / 340 - power * 0.25, 0.72, 1.8);
+      const spd = airSpeed(d, T), vz = (16 + GRAVITY * T * T / 2) / T;
       b.owner = null; b.x += dx * 6; b.y += dy * 6; b.z = 1;
       b.vx = dx * spd; b.vy = dy * spd; b.vz = vz; b.spin = (top ? 1 : -1) * sign * (.24 + power * .1);
-      const wind=-b.spin*travel(.42,T)*.52;
+      const wind=-bend(b.spin,T)*.52;
       [b.vx,b.vy]=[b.vx*Math.cos(wind)-b.vy*Math.sin(wind),b.vx*Math.sin(wind)+b.vy*Math.cos(wind)]; b.lock = 0.08; b.last = team; b.lastPlayer = p.id; b.shot = false; b.finesse = false;
       const recv = nearest(g, team, tx, ty, p.id);
       if (recv) { g.pass = { team, from: p.id, to: recv.id, x: tx, y: ty, through: false, lob: true, cross: true, time: T + 1.4 }; if (!g.bot[team]) g.selected[team] = recv.id; }
@@ -1013,7 +1020,7 @@ function executeSetPiece(g, kind, aimX, aimY, power, modifier) {
   } else if (sp.kind === 'penalty') {
     const aimOffset = clamp(sp.aimY || aimY, -1, 1) * 32;
     const [dx, dy] = unit(attackGoalX - b.x, (H / 2 + aimOffset) - b.y);
-    const spd = lerp(245, 340, power), d = Math.hypot(attackGoalX - b.x, (H / 2 + aimOffset) - b.y), flight = d / spd;
+    const spd = lerp(245, 340, power), d = Math.hypot(attackGoalX - b.x, (H / 2 + aimOffset) - b.y), flight = airTime(d, spd);
     const targetH = power < 0.3 ? 3 : power <= 0.9 ? 4 + ((power - 0.3) / 0.6) * 18 : 23 + (power - 0.9) * 95;
     b.owner = null; b.z = 0.5; b.vx = dx * spd; b.vy = dy * spd; b.vz = (targetH + GRAVITY * flight * flight / 2) / flight;
     b.spin = modifier ? -sign * Math.sign(aimOffset || 1) * 0.45 : 0; b.lock = 0.06; b.last = team; b.lastPlayer = p.id; b.shot = true; b.finesse = !!modifier;
@@ -1314,7 +1321,9 @@ export function step(g,inputs=[{},{}],dt=1/30) {
         const keeper=p.n===1&&inBox(p.team,p.x,p.y);
         const radius=keeper?(b.shot?12+(p.diveTime>0&&p.diveDelay<=0?3:0):22):g.pass?.to===p.id?18:12;
         if(p.dispossessed>0||p.cool>0&&p.team===b.last||p.diveTime>0&&!b.shot)continue;
-        if(d<radius&&z<=(keeper?KEEPER_REACH:HEAD_REACH))candidates.push({p,t,z,d,keeper});
+        // The man a lofted pass is meant for lets it drop to his chest instead of heading it on.
+        const waits=g.pass?.to===p.id&&g.pass.lob&&!g.pass.cross&&b.vz<0;
+        if(d<radius&&z<=(keeper?KEEPER_REACH:waits?FOOT_REACH:HEAD_REACH))candidates.push({p,t,z,d,keeper});
       }
       candidates.sort((a,c)=>a.t-c.t||a.d-c.d);
       if(candidates.length){
