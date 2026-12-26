@@ -1,21 +1,22 @@
 #include "TeamTacticalCoordinator.h"
-#include "FootballerCharacter.h"
-#include "FootballBall.h"
 #include "TouchlineGameMode.h"
+#include "FootballBall.h"
+#include "FootballerCharacter.h"
+#include "HAL/IConsoleManager.h"
 #include <cfloat>
 
 namespace
 {
-	float DeterministicNoise(float A, float B)
-	{
-		const float V = FMath::Sin(A * 12.9898f + B * 78.233f) * 43758.5453f;
-		return V - FMath::FloorToFloat(V);
-	}
+	FVector2D ToXY(const FVector& V) { return FVector2D(V.X, V.Y); }
 
-	FORCEINLINE FVector2D ToXY(const FVector& V)
-	{
-		return FVector2D(V.X, V.Y);
-	}
+	TAutoConsoleVariable<float> CVarTight(TEXT("td.Football.Marking"), 0.3f, TEXT("How closely men are marked near goal, 0 to 1."));
+
+	TAutoConsoleVariable<float> CVarLine(TEXT("td.Football.Line"), 0.5f, TEXT("How far up the defensive line stands, as a share of the way to the ball."));
+
+	constexpr float RunSeconds = 1.8f;
+	constexpr float KeepClear = 750.f;	// only the presser and his cover go nearer to an opponent's ball
+
+	bool IsOutfield(const AFootballerCharacter* P) { return IsValid(P) && !P->bSentOff && P->Attributes.Role != EPlayerRole::GK; }
 }
 
 UTeamTacticalCoordinator::UTeamTacticalCoordinator()
@@ -23,128 +24,307 @@ UTeamTacticalCoordinator::UTeamTacticalCoordinator()
 	PrimaryComponentTick.bCanEverTick = false;
 }
 
-float UTeamTacticalCoordinator::ProgressTowardAttackGoalCm(ETouchlineTeam Team, float WorldX)
+float UTeamTacticalCoordinator::Progress(ETouchlineTeam Team, float WorldX)
 {
-	// Returns 0 at own goal line (-5250 for Coral, +5250 for Sky) and 10500 at attack goal line
-	return Team == ETouchlineTeam::Coral
-		? (WorldX + TouchlinePitch::HalfLengthCm)
-		: (TouchlinePitch::HalfLengthCm - WorldX);
+	return Team == ETouchlineTeam::Coral ? WorldX + TouchlinePitch::HalfLengthCm : TouchlinePitch::HalfLengthCm - WorldX;
+}
+
+FVector2D UTeamTacticalCoordinator::FromProgress(ETouchlineTeam Team, float ProgressCm, float WorldY)
+{
+	return FVector2D(Team == ETouchlineTeam::Coral ? ProgressCm - TouchlinePitch::HalfLengthCm : TouchlinePitch::HalfLengthCm - ProgressCm, WorldY);
+}
+
+float UTeamTacticalCoordinator::DefensiveLine(float BallProgress)
+{
+	return FMath::Clamp(BallProgress * CVarLine.GetValueOnGameThread() - 250.f, 850.f, 5000.f);
 }
 
 float UTeamTacticalCoordinator::LaneDistance2D(const FVector2D& P, const FVector2D& A, const FVector2D& B)
 {
 	const FVector2D AB = B - A;
-	const float Denom = FMath::Max(1.f, AB.SizeSquared());
-	const float T = FMath::Clamp(FVector2D::DotProduct(P - A, AB) / Denom, 0.f, 1.f);
+	const float T = FMath::Clamp(FVector2D::DotProduct(P - A, AB) / FMath::Max(1.f, AB.SizeSquared()), 0.f, 1.f);
 	return FVector2D::Distance(P, A + AB * T);
 }
 
-float UTeamTacticalCoordinator::PassSpaceScore(
-	const AFootballerCharacter* Carrier,
-	const FVector2D& TargetXY,
-	const TArray<AFootballerCharacter*>& AllPlayers)
+float UTeamTacticalCoordinator::ReachTime(const AFootballerCharacter* Player, const FVector2D& Point)
 {
-	float NearestOpp = 1200.f;
-	float LaneGap = 800.f;
-	const FVector2D CarrierXY(Carrier->GetActorLocation().X, Carrier->GetActorLocation().Y);
-
-	for (const AFootballerCharacter* Q : AllPlayers)
-	{
-		if (!IsValid(Q) || Q->bSentOff || Q->Team == Carrier->Team) continue;
-		const FVector2D OppXY(Q->GetActorLocation().X, Q->GetActorLocation().Y);
-		NearestOpp = FMath::Min(NearestOpp, FVector2D::Distance(OppXY, TargetXY));
-		LaneGap = FMath::Min(LaneGap, LaneDistance2D(OppXY, CarrierXY, TargetXY));
-	}
-	return (NearestOpp * 0.45f - FMath::Max(0.f, 320.f - LaneGap) * 4.f) / TouchlinePitch::SimToCm;
+	// Carried on by his momentum while he turns, then a second or so of speeding up.
+	const FVector2D From = ToXY(Player->GetActorLocation()) + ToXY(Player->GetVelocity()) * 0.25f;
+	const float Distance = FMath::Max(0.f, FVector2D::Distance(From, Point) - 70.f);
+	const float Speed = TouchlinePitch::SprintSpeedCm * (0.88f + Player->Attributes.Pace * 0.14f) * 0.95f;
+	return 0.15f + Distance / Speed + 0.35f * (1.f - FMath::Exp(-Distance / 250.f));
 }
 
-float UTeamTacticalCoordinator::LaneInterceptionRisk(
-	const AFootballerCharacter* Passer,
-	const FVector2D& TargetXY,
-	const TArray<AFootballerCharacter*>& AllPlayers)
+void UTeamTacticalCoordinator::ForgetMatch()
 {
-	const FVector2D PasserXY(Passer->GetActorLocation().X, Passer->GetActorLocation().Y);
-	const FVector2D Delta = TargetXY - PasserXY;
-	const float Length = FMath::Max(1.f, Delta.Size());
-	float Risk = 0.f;
-
-	for (const AFootballerCharacter* Q : AllPlayers)
+	TeamInCharge = ETouchlineTeam::Coral;
+	ShotAge = -1.f;
+	for (int32 Idx = 0; Idx < 2; ++Idx)
 	{
-		if (!IsValid(Q) || Q->bSentOff || Q->Team == Passer->Team) continue;
-		const FVector2D OppXY(Q->GetActorLocation().X, Q->GetActorLocation().Y);
-		const float Along = FVector2D::DotProduct(OppXY - PasserXY, Delta) / Length;
-		if (Along < 30.f || Along > Length + 120.f) continue;
-
-		const float TimeFactor = FMath::Min(0.85f, Along / 1750.f);
-		const FVector2D FutureOpp = OppXY + FVector2D(Q->GetVelocity().X, Q->GetVelocity().Y) * TimeFactor;
-		const float GapSim = LaneDistance2D(FutureOpp, PasserXY, TargetXY) / TouchlinePitch::SimToCm;
-		Risk = FMath::Max(Risk, FMath::Clamp((17.f + TimeFactor * 29.f - GapSim) * 5.f, 0.f, 130.f));
+		PresserId[Idx] = RunnerId[Idx] = -1;
+		LineCm[Idx] = 2000.f;
+		RunTime[Idx] = 0.f;
 	}
-	return Risk;
 }
 
-FVector2D UTeamTacticalCoordinator::ComputeReceivingPoint(const AFootballerCharacter* Receiver, const AFootballBall* Ball)
+void UTeamTacticalCoordinator::ObserveBall(const AFootballBall* Ball, const TArray<AFootballerCharacter*>& AllPlayers, float DeltaTime)
 {
-	const FVector BallLoc = Ball->GetActorLocation();
-	const FVector2D BallXY(BallLoc.X, BallLoc.Y);
-	const FVector BallVel = Ball->GetBallVelocity();
-	const float SpeedCm = BallVel.Size2D();
-
-	if (Ball->bHasActivePass && Ball->bPassIsLob && (Ball->GetBallHeightAboveTurf() > 150.f || FVector2D::Distance(ToXY(Receiver->GetActorLocation()), BallXY) > 600.f))
+	const AFootballerCharacter* Owner = Ball->OwnerPlayer;
+	// Once it has come back off a post or died on the way, it is a loose ball like any other.
+	const bool bShot = Ball->bIsActiveShot && !Owner && Ball->GetBallVelocity().Size2D() > 500.0
+		&& Ball->GetBallVelocity().X * TouchlinePitch::AttackSign(Ball->LastTouchTeam) > 0.0;
+	if (bShot && ShotAge < 0.f)
 	{
-		return FVector2D(Ball->PassTargetLocation.X, Ball->PassTargetLocation.Y);
+		KeeperRead = FMath::FRand();
+		KeeperGuess = FMath::FRand();
 	}
-	if (SpeedCm < 10.f)
+	ShotAge = bShot ? FMath::Max(0.f, ShotAge) + DeltaTime : -1.f;
+
+	BallPath.Reset();
+	const FVector Now = Ball->GetActorLocation();
+	BallPath.Add({ 0.f, Now });
+	if (Owner)
 	{
-		return BallXY;
+		for (float T = 0.1f; T < 1.05f; T += 0.1f) BallPath.Add({ T, Now + Owner->GetVelocity() * T });
+	}
+	else
+	{
+		for (float T = 0.05f; T <= AFootballBall::PathSeconds; T += 0.05f)
+		{
+			const FVector At = Ball->LocationIn(T);
+			BallPath.Add({ T, At });
+			if (FMath::Abs(At.X) > TouchlinePitch::HalfLengthCm + 30.f || FMath::Abs(At.Y) > TouchlinePitch::HalfWidthCm + 30.f) break;
+		}
 	}
 
-	const FVector2D RecXY(Receiver->GetActorLocation().X, Receiver->GetActorLocation().Y);
-	const FVector2D VelDir = FVector2D(BallVel.X, BallVel.Y) / SpeedCm;
-	const float Along = FVector2D::DotProduct(RecXY - BallXY, VelDir);
-	const float PassDist = (Ball->bHasActivePass && Ball->bPassIsThrough)
-		? FMath::Max(Along, FVector2D::Distance(BallXY, ToXY(Ball->PassTargetLocation)) * (Along > 0.f ? 1.f : 0.f))
-		: Along;
-	const float Reach = AFootballBall::ComputeRollDistanceCm(SpeedCm, 0.85f);
-	const float Ahead = (Ball->bHasActivePass && Ball->bPassIsThrough && Along > 0.f)
-		? PassDist
-		: FMath::Clamp(PassDist - 70.f, FMath::Min(50.f, Reach), Reach);
+	float Soonest[2] = { 99.f, 99.f };
+	for (const AFootballerCharacter* P : AllPlayers)
+	{
+		if (!IsValid(P)) continue;
+		FBallArrival& M = Arrivals[P->PlayerId];
+		M = FBallArrival();
+		if (P->bSentOff) continue;
+		const bool bHands = P->Attributes.Role == EPlayerRole::GK && TouchlinePitch::IsInPenaltyBox(P->Team, Now);
+		const float Late = P->ActionCooldown + P->DispossessedCooldown;
+		for (const FPathPoint& B : BallPath)
+		{
+			if (B.At.Z > (bHands ? 250.f : 185.f)) continue;
+			M.Point = B.At;
+			M.Time = FMath::Max(B.Time, Late + ReachTime(P, ToXY(B.At)));
+			if (M.Time <= B.Time) break;
+		}
+		if (M.Time >= 99.f)
+		{
+			// Out of everybody's reach for as long as can be seen: that is where to go meanwhile.
+			M.Point = BallPath.Last().At;
+			M.Time = FMath::Max(BallPath.Last().Time, Late + ReachTime(P, ToXY(M.Point)));
+		}
+		if (P != Owner) Soonest[TouchlinePitch::TeamIndex(P->Team)] = FMath::Min(Soonest[TouchlinePitch::TeamIndex(P->Team)], M.Time);
+	}
 
-	return FVector2D(
-		FMath::Clamp(BallXY.X + VelDir.X * Ahead, -TouchlinePitch::HalfLengthCm + 120.f, TouchlinePitch::HalfLengthCm - 120.f),
-		FMath::Clamp(BallXY.Y + VelDir.Y * Ahead, -TouchlinePitch::HalfWidthCm + 120.f, TouchlinePitch::HalfWidthCm - 120.f));
+	// A loose ball belongs to whoever had it until the other side is clearly quicker to it.
+	const int32 Had = TouchlinePitch::TeamIndex(TeamInCharge);
+	if (Owner) TeamInCharge = Owner->Team;
+	else if (Ball->bHasActivePass) TeamInCharge = Ball->PassTeam;
+	else if (Soonest[1 - Had] + 0.3f < Soonest[Had]) TeamInCharge = Had == 0 ? ETouchlineTeam::Sky : ETouchlineTeam::Coral;
+}
+
+void UTeamTacticalCoordinator::ObserveSpot(const FVector& Spot, const TArray<AFootballerCharacter*>& AllPlayers)
+{
+	for (const AFootballerCharacter* P : AllPlayers)
+	{
+		if (!IsValid(P)) continue;
+		FBallArrival& M = Arrivals[P->PlayerId];
+		M.Point = Spot;
+		M.Time = ReachTime(P, ToXY(Spot));
+	}
 }
 
 FVector2D UTeamTacticalCoordinator::ChooseOpenPosition(
-	const AFootballerCharacter* Player,
-	const TArray<FVector2D>& Candidates,
-	const AFootballerCharacter* Carrier,
-	const TArray<AFootballerCharacter*>& AllPlayers)
+	const AFootballerCharacter* Player, TConstArrayView<FVector2D> Candidates, const AFootballerCharacter* Carrier, const TArray<AFootballerCharacter*>& AllPlayers)
 {
 	FVector2D Best = Candidates[0];
 	float BestScore = -FLT_MAX;
-	const FVector2D PlayerXY(Player->GetActorLocation().X, Player->GetActorLocation().Y);
-
-	for (FVector2D Cand : Candidates)
+	for (FVector2D Spot : Candidates)
 	{
-		Cand.X = FMath::Clamp(Cand.X, -TouchlinePitch::HalfLengthCm + 450.f, TouchlinePitch::HalfLengthCm - 450.f);
-		Cand.Y = FMath::Clamp(Cand.Y, -TouchlinePitch::HalfWidthCm + 350.f, TouchlinePitch::HalfWidthCm - 350.f);
+		Spot.X = FMath::Clamp(Spot.X, -TouchlinePitch::HalfLengthCm + 450.f, TouchlinePitch::HalfLengthCm - 450.f);
+		Spot.Y = FMath::Clamp(Spot.Y, -TouchlinePitch::HalfWidthCm + 250.f, TouchlinePitch::HalfWidthCm - 250.f);
 
-		float Score = Carrier ? PassSpaceScore(Carrier, Cand, AllPlayers) : 0.f;
+		float Score = Carrier ? PassSpaceScore(Carrier, Spot, AllPlayers) : 0.f;
 		for (const AFootballerCharacter* Q : AllPlayers)
 		{
 			if (!IsValid(Q) || Q->bSentOff || Q->Team != Player->Team || Q == Player) continue;
-			const float DSim = FVector2D::Distance(ToXY(Q->GetActorLocation()), Cand) / TouchlinePitch::SimToCm;
-			Score -= FMath::Max(0.f, 65.f - DSim) * 0.8f;
+			Score -= FMath::Max(0.f, 80.f - FVector2D::Distance(ToXY(Q->GetActorLocation()), Spot) / TouchlinePitch::SimToCm) * 0.8f;
 		}
-		Score -= (FVector2D::Distance(PlayerXY, Cand) / TouchlinePitch::SimToCm) * 0.055f;
+		Score -= FVector2D::Distance(ToXY(Player->GetActorLocation()), Spot) / TouchlinePitch::SimToCm * 0.06f;
 		if (Score > BestScore)
 		{
 			BestScore = Score;
-			Best = Cand;
+			Best = Spot;
 		}
 	}
 	return Best;
+}
+
+FVector2D UTeamTacticalCoordinator::DefendPlace(const AFootballerCharacter* Player, const FVector2D& Ball, float Line)
+{
+	const int32 N = Player->Attributes.SquadNumber;
+	const float BallU = Progress(Player->Team, Ball.X);
+	const float HomeY = Player->Attributes.HomePositionCm.Y;
+	// The whole block slides across with the ball and closes up.
+	const float Y = HomeY * 0.62f + Ball.Y * 0.4f;
+	if (N <= 5) return FromProgress(Player->Team, Line, Y);
+	if (N <= 9) return FromProgress(Player->Team, FMath::Min(Line + (N == 7 || N == 8 ? 950.f : 1100.f), FMath::Max(BallU + 250.f, Line + 500.f)), Y);
+	// One forward screens in front of their midfield, the other stays up as the way out.
+	return FromProgress(Player->Team, FMath::Clamp(BallU + (N == 10 ? -300.f : 350.f), Line + 1700.f, Line + 2900.f), HomeY * 0.6f + Ball.Y * 0.35f);
+}
+
+FVector2D UTeamTacticalCoordinator::AttackPlace(const AFootballerCharacter* Player, const FVector2D& Ball, float OnsideCm, ETacticalIntent& OutIntent)
+{
+	const ETouchlineTeam Team = Player->Team;
+	const int32 N = Player->Attributes.SquadNumber;
+	const float BallU = Progress(Team, Ball.X);
+	const float Side = Player->Attributes.HomePositionCm.Y < 0.f ? -1.f : 1.f;
+	const bool bBallSide = Side * Ball.Y > 500.f;
+	const bool bHolds = FMath::Abs(Ball.Y) > 500.f ? bBallSide : N == 8;	// of the two in midfield, the one who stays behind the ball
+	const float BallSide = Ball.Y < 0.f ? -1.f : 1.f;
+	const float End = TouchlinePitch::LengthCm;
+	const bool bCross = BallU > 7700.f && FMath::Abs(Ball.Y) > 1300.f;
+	float U = BallU, Y = 0.f;
+	OutIntent = ETacticalIntent::Shape;
+
+	switch (N)
+	{
+	case 3: case 4:
+		U = FMath::Clamp(BallU - 1700.f, 1000.f, 5300.f);
+		Y = Side * (BallU < 3500.f ? 1250.f : 750.f) + Ball.Y * 0.15f;
+		break;
+	case 2: case 5:
+		U = FMath::Clamp(BallU - (bBallSide ? 350.f : 1100.f), 1500.f, 7600.f);
+		Y = Side * (bBallSide ? 2850.f : 1900.f);
+		if (bBallSide && BallU > 5000.f) OutIntent = ETacticalIntent::Overlap;
+		break;
+	case 6: case 9:
+		U = FMath::Clamp(BallU + 900.f, 3600.f, End - 700.f);
+		Y = Side * 2750.f;
+		OutIntent = ETacticalIntent::WideRun;
+		if (bCross && !bBallSide)
+		{
+			U = End - 850.f;
+			Y = Side * 750.f;
+		}
+		break;
+	case 7: case 8:
+		// One behind the ball, one between their lines.
+		U = FMath::Clamp(BallU + (bHolds ? -900.f : 800.f), 2000.f, End - 1650.f);
+		Y = Side * 750.f + Ball.Y * 0.4f;
+		OutIntent = ETacticalIntent::ShowForPass;
+		if (bCross)
+		{
+			U = End - (N == 8 ? 1500.f : 2200.f);
+			Y = Side * 250.f;
+		}
+		break;
+	default:
+		if (bCross)
+		{
+			U = N == 10 ? End - 620.f : End - 950.f;
+			Y = N == 10 ? BallSide * 260.f : -BallSide * 260.f;
+			OutIntent = ETacticalIntent::ChannelRun;
+		}
+		else if (N == 10)
+		{
+			U = FMath::Min(OnsideCm - 40.f, FMath::Max(BallU + 1900.f, 5600.f));
+			Y = Side * 550.f + Ball.Y * 0.25f;
+			OutIntent = ETacticalIntent::ChannelRun;
+		}
+		else
+		{
+			U = FMath::Clamp(BallU + 1100.f, 4600.f, OnsideCm - 250.f);
+			Y = Side * 450.f + Ball.Y * 0.5f;
+			OutIntent = ETacticalIntent::DropForPass;
+		}
+	}
+	if (!bCross && BallU > 6700.f)
+	{
+		// Ball in the last third: men on the shoulder of the last defender and one on the edge of the box.
+		const float LastMan = FMath::Min(OnsideCm - 60.f, End - 700.f);
+		if ((N == 6 || N == 9) && !bBallSide) { U = LastMan; Y = Side * 1150.f; }
+		else if (N == 10) { U = LastMan; Y = BallSide * 450.f; OutIntent = ETacticalIntent::ChannelRun; }
+		else if (N == 11) { U = LastMan - 150.f; Y = -BallSide * 350.f; OutIntent = ETacticalIntent::ChannelRun; }
+		else if ((N == 7 || N == 8) && !bHolds) { U = FMath::Clamp(BallU + 500.f, 7700.f, End - 1800.f); Y = Side * 350.f + Ball.Y * 0.3f; }
+	}
+	return FromProgress(Team, U, Y);
+}
+
+void UTeamTacticalCoordinator::UpdateRun(
+	ETouchlineTeam Team, const AFootballerCharacter* Owner, const TArray<AFootballerCharacter*>& Outfield, const TArray<AFootballerCharacter*>& AllPlayers, float DeltaTime)
+{
+	const int32 Idx = TouchlinePitch::TeamIndex(Team);
+	FTeamTacticalContext& Ctx = Contexts[Idx];
+	RunTime[Idx] -= DeltaTime;
+	for (AFootballerCharacter* P : Outfield)
+	{
+		if (RunTime[Idx] > 0.f && P->PlayerId == RunnerId[Idx]) Ctx.LineBreakingRunner = P;
+	}
+	if (AFootballerCharacter* Runner = Ctx.LineBreakingRunner)
+	{
+		// Gone too early, or the moment has passed: check back.
+		if (Runner == Owner || Progress(Team, Runner->GetActorLocation().X) > Ctx.OnsideProgressCm + 120.f)
+		{
+			Ctx.LineBreakingRunner = nullptr;
+			RunTime[Idx] = 0.f;
+		}
+		return;
+	}
+	if (RunTime[Idx] > -0.8f || !Owner) return;
+
+	// Start when the passer has his head up and a moment to play it.
+	const float Sign = TouchlinePitch::AttackSign(Team);
+	const float OwnerU = Progress(Team, Owner->GetActorLocation().X);
+	if (Owner->PossessionTime < 0.15f || Sign * Owner->GetActorForwardVector().X < 0.2f || OwnerU < 3000.f || Ctx.OnsideProgressCm > TouchlinePitch::LengthCm - 1300.f) return;
+	for (const AFootballerCharacter* Q : AllPlayers)
+	{
+		if (IsOutfield(Q) && Q->Team != Team && FVector::Dist2D(Q->GetActorLocation(), Owner->GetActorLocation()) < 230.f) return;
+	}
+	float Best = -0.35f;	// as long as he has a head start on whoever is nearest to where he is going
+	for (AFootballerCharacter* P : Outfield)
+	{
+		const float U = Progress(Team, P->GetActorLocation().X);
+		const float Gap = FVector::Dist2D(P->GetActorLocation(), Owner->GetActorLocation());
+		if (P == Owner || P->Attributes.SquadNumber < 6 || U < OwnerU + 250.f || U < Ctx.OnsideProgressCm - 900.f || U > Ctx.OnsideProgressCm || Gap > 3000.f) continue;
+		for (const float Shift : { -700.f, -350.f, 0.f, 350.f, 700.f })
+		{
+			const FVector2D To = FromProgress(Team, FMath::Min(Ctx.OnsideProgressCm + 1100.f, TouchlinePitch::LengthCm - 450.f),
+				FMath::Clamp(P->GetActorLocation().Y * 0.9f + Shift, -2700.f, 2700.f));
+			float Rival = 9.f;
+			for (const AFootballerCharacter* Q : AllPlayers)
+			{
+				if (IsOutfield(Q) && Q->Team != Team) Rival = FMath::Min(Rival, ReachTime(Q, To));
+			}
+			const float Score = Rival - ReachTime(P, To) + (P->Attributes.SquadNumber >= 10 ? 0.1f : 0.f);
+			if (Score > Best)
+			{
+				Best = Score;
+				RunnerId[Idx] = P->PlayerId;
+				RunTime[Idx] = RunSeconds;
+				RunTarget[Idx] = To;
+				Ctx.LineBreakingRunner = P;
+				P->PlanRefreshTimer = 0.f;
+			}
+		}
+	}
+}
+
+float UTeamTacticalCoordinator::TimeToAffectPlay(const AFootballerCharacter* Player, const AFootballBall* Ball) const
+{
+	const AFootballerCharacter* Owner = Ball->OwnerPlayer;
+	if (!Owner || Owner->Team == Player->Team) return Arrivals[Player->PlayerId].Time;
+	// Against a carrier it is the way to goal that has to be reached; chasing from behind is second best.
+	const FVector2D Carrier = ToXY(Owner->GetActorLocation()) + ToXY(Owner->GetVelocity()) * 0.4f;
+	const FVector2D ToGoal = (FVector2D(TouchlinePitch::OwnGoalX(Player->Team), 0.f) - Carrier).GetSafeNormal();
+	const bool bBeaten = FVector2D::DotProduct(ToXY(Player->GetActorLocation()) - Carrier, ToGoal) < -50.f;
+	return ReachTime(Player, Carrier + ToGoal * 190.f) + (bBeaten ? 0.5f : 0.f);
 }
 
 void UTeamTacticalCoordinator::UpdateTeamContext(
@@ -156,635 +336,341 @@ void UTeamTacticalCoordinator::UpdateTeamContext(
 	const FFootballerInputState& HumanInput,
 	float DeltaTime)
 {
-	const int32 TeamIdx = TouchlinePitch::TeamIndex(Team);
-	FTeamTacticalContext& Ctx = Contexts[TeamIdx];
+	const int32 Idx = TouchlinePitch::TeamIndex(Team);
+	FTeamTacticalContext& Ctx = Contexts[Idx];
 	Ctx = FTeamTacticalContext{};
 	Ctx.Team = Team;
+	Ctx.bTeamHasPossession = TeamInCharge == Team;
 
-	if (!IsValid(Ball)) return;
-
-	const float Sign = TouchlinePitch::AttackSign(Team);
 	const FVector BallLoc = Ball->GetActorLocation();
-	const AFootballerCharacter* Owner = Ball->OwnerPlayer;
-	const bool bHasOwner = IsValid(Owner);
-	const bool bTeamPossession = (bHasOwner && Owner->Team == Team) || (!bHasOwner && Ball->bHasActivePass && Ball->PassTeam == Team);
-	Ctx.bTeamHasPossession = bTeamPossession;
+	const FVector2D BallXY = ToXY(BallLoc);
+	const float BallU = Progress(Team, BallLoc.X);
+	AFootballerCharacter* Owner = Ball->OwnerPlayer;
+	Ctx.OnsideProgressCm = FMath::Max3(ComputeOffsideLineProgressCm(Team, AllPlayers), BallU, TouchlinePitch::HalfLengthCm);
 
 	TArray<AFootballerCharacter*> Outfield;
 	for (AFootballerCharacter* P : AllPlayers)
 	{
-		if (IsValid(P) && !P->bSentOff && P->Team == Team && P->Attributes.Role != EPlayerRole::GK)
-		{
-			Outfield.Add(P);
-		}
+		if (IsOutfield(P) && P->Team == Team) Outfield.Add(P);
 	}
 
+	// Who goes to the ball. The team mates of a person who is on his way there himself leave it to him.
 	const bool bManual = !bIsBotTeam && IsValid(HumanSelected);
-	const bool bHumanEngaged = bManual && FVector::Dist2D(HumanSelected->GetActorLocation(), BallLoc) < 950.f && HumanInput.MoveAxis.Size() > 0.15f;
-
-	TArray<AFootballerCharacter*> Candidates;
+	bool bHumanEngaged = bManual && FVector::Dist2D(HumanSelected->GetActorLocation(), BallLoc) < 950.f && HumanInput.MoveAxis.Size() > 0.15f
+		&& !HumanSelected->IsDown() && HumanSelected->Attributes.Role != EPlayerRole::GK;
+	if (bHumanEngaged && Owner && Owner->Team != Team)
+	{
+		// Running somewhere else he is not the one who goes to the ball. Close to it, any way he moves is part of the duel.
+		const FVector2D ToCarrier = ToXY(Owner->GetActorLocation()) + ToXY(Owner->GetVelocity()) * 0.4f - ToXY(HumanSelected->GetActorLocation());
+		const bool bWas = PresserId[Idx] == HumanSelected->PlayerId;
+		bHumanEngaged = ToCarrier.Size() < 350.f || FVector2D::DotProduct(ToCarrier.GetSafeNormal(), HumanInput.MoveAxis.GetSafeNormal()) > (bWas ? -0.1f : 0.2f);
+	}
+	float Best = FLT_MAX;
 	for (AFootballerCharacter* P : Outfield)
 	{
-		if (!bManual || P != HumanSelected)
-		{
-			Candidates.Add(P);
-		}
+		if (P->IsDown() || (bManual && P == HumanSelected)) continue;
+		const float Time = TimeToAffectPlay(P, Ball) - (P->PlayerId == PresserId[Idx] ? 0.25f : 0.f) - (P == Ball->IntendedReceiver ? 0.4f : 0.f);
+		if (Time < Best) { Best = Time; Ctx.Presser = P; }
+	}
+	if (bHumanEngaged) Ctx.Presser = HumanSelected;
+	PresserId[Idx] = Ctx.Presser ? Ctx.Presser->PlayerId : -1;
+
+	const FVector2D CoverPoint = BallXY + (FVector2D(TouchlinePitch::OwnGoalX(Team), 0.f) - BallXY).GetSafeNormal() * 700.f;
+	Best = FLT_MAX;
+	for (AFootballerCharacter* P : Outfield)
+	{
+		if (P == Ctx.Presser || (bManual && P == HumanSelected)) continue;
+		// Centre backs leave the line only when there is nobody else.
+		const float Gap = FVector2D::Distance(ToXY(P->GetActorLocation()), CoverPoint) + (P->Attributes.Role == EPlayerRole::CB ? 350.f : 0.f);
+		if (Gap < Best) { Best = Gap; Ctx.Cover = P; }
 	}
 
-	auto PresserScore = [&](const AFootballerCharacter* P)
+	float BackFour = 0.f;
+	int32 Backs = 0;
+	for (const AFootballerCharacter* P : Outfield)
 	{
-		float S = FVector::Dist2D(P->GetActorLocation(), BallLoc) / TouchlinePitch::SimToCm;
-		if (P->Attributes.Role == EPlayerRole::CB && Sign * BallLoc.X > -800.f) S += 65.f;
-		return S;
-	};
-	Candidates.Sort([&](const AFootballerCharacter& A, const AFootballerCharacter& B) { return PresserScore(&A) < PresserScore(&B); });
-
-	PresserHoldTimer[TeamIdx] = FMath::Max(0.f, PresserHoldTimer[TeamIdx] - DeltaTime);
-	AFootballerCharacter* PrevPresser = nullptr;
-	for (AFootballerCharacter* P : Candidates)
-	{
-		if (P->PlayerId == PresserIdMemory[TeamIdx]) { PrevPresser = P; break; }
+		if (P->Attributes.Role != EPlayerRole::CB) continue;
+		BackFour += Progress(Team, P->GetActorLocation().X);
+		++Backs;
 	}
 
-	AFootballerCharacter* Presser = bHumanEngaged ? HumanSelected : (Candidates.Num() > 0 ? Candidates[0] : nullptr);
-	if (!bHumanEngaged && PrevPresser && Presser && PresserHoldTimer[TeamIdx] > 0.f && PresserScore(PrevPresser) < PresserScore(Presser) + 75.f)
+	if (Ctx.bTeamHasPossession)
 	{
-		Presser = PrevPresser;
-	}
-	if ((Presser ? Presser->PlayerId : -1) != PresserIdMemory[TeamIdx])
-	{
-		PresserIdMemory[TeamIdx] = Presser ? Presser->PlayerId : -1;
-		PresserHoldTimer[TeamIdx] = 0.65f;
-	}
-	Ctx.Presser = Presser;
+		if (Backs > 0) LineCm[Idx] = BackFour / Backs;
+		UpdateRun(Team, Owner && Owner->Team == Team ? Owner : nullptr, Outfield, AllPlayers, DeltaTime);
+		if (!Owner) return;
 
-	const FVector CoverPoint(BallLoc.X - Sign * 680.f, FMath::Clamp(BallLoc.Y * 0.75f, -TouchlinePitch::HalfWidthCm + 450.f, TouchlinePitch::HalfWidthCm - 450.f), 0.f);
-	float BestCoverDist = FLT_MAX;
-	for (AFootballerCharacter* P : Candidates)
-	{
-		if (P == Presser) continue;
-		const float D = FVector::Dist2D(P->GetActorLocation(), CoverPoint);
-		if (D < BestCoverDist) { BestCoverDist = D; Ctx.Cover = P; }
-	}
-
-	if (bHasOwner && Owner->Team == Team)
-	{
-		const float OwnerProg = ProgressTowardAttackGoalCm(Team, Owner->GetActorLocation().X);
-		TArray<AFootballerCharacter*> Available;
-		for (AFootballerCharacter* P : Outfield)
-		{
-			if (P != Owner) Available.Add(P);
-		}
-
-		TArray<AFootballerCharacter*> Ahead;
-		for (AFootballerCharacter* P : Available)
-		{
-			if (ProgressTowardAttackGoalCm(Team, P->GetActorLocation().X) > OwnerProg + 200.f)
-			{
-				Ahead.Add(P);
-			}
-		}
-
-		TArray<AFootballerCharacter*> RunnerPool;
-		for (AFootballerCharacter* P : (Ahead.Num() > 0 ? Ahead : Available))
-		{
-			if (P->Attributes.SquadNumber >= 6) RunnerPool.Add(P);
-		}
-		RunnerPool.Sort([&](const AFootballerCharacter& A, const AFootballerCharacter& B)
-		{
-			auto ScoreFn = [&](const AFootballerCharacter& P)
-			{
-				const float DistSim = FVector::Dist2D(P.GetActorLocation(), Owner->GetActorLocation()) / TouchlinePitch::SimToCm;
-				const float ProgSim = ProgressTowardAttackGoalCm(Team, P.GetActorLocation().X) / TouchlinePitch::SimToCm;
-				return DistSim - ProgSim * 0.08f - P.Attributes.Awareness * 35.f - (P.Attributes.SquadNumber >= 10 ? 80.f : 0.f)
-					- (P.TacticalIntent == ETacticalIntent::LineBreakingRun ? 65.f : 0.f);
-			};
-			return ScoreFn(A) < ScoreFn(B);
-		});
-		if (RunnerPool.Num() > 0) Ctx.LineBreakingRunner = RunnerPool[0];
-
-		TArray<AFootballerCharacter*> SupportPool;
-		for (AFootballerCharacter* P : Available)
-		{
-			if (P != Ctx.LineBreakingRunner) SupportPool.Add(P);
-		}
-		SupportPool.Sort([&](const AFootballerCharacter& A, const AFootballerCharacter& B)
-		{
-			auto S = [&](const AFootballerCharacter& P)
-			{
-				const float DistSim = FVector::Dist2D(P.GetActorLocation(), Owner->GetActorLocation()) / TouchlinePitch::SimToCm;
-				const bool bOpt = P.TacticalIntent == ETacticalIntent::WallPassOption || P.TacticalIntent == ETacticalIntent::ForwardDiagonal || P.TacticalIntent == ETacticalIntent::RecycleOption;
-				return DistSim + (P.Attributes.SquadNumber <= 4 ? 28.f : 0.f) - (bOpt ? 30.f : 0.f);
-			};
-			return S(A) < S(B);
-		});
-
+		// The three nearest offer him a way out to the side, forwards and back.
 		TSet<int32> Taken;
-		auto PickSupport = [&](ETacticalIntent DesiredPrev) -> AFootballerCharacter*
+		auto PickSupport = [&](ETacticalIntent Intent) -> AFootballerCharacter*
 		{
-			for (AFootballerCharacter* P : SupportPool)
-				if (!Taken.Contains(P->PlayerId) && P->TacticalIntent == DesiredPrev) { Taken.Add(P->PlayerId); return P; }
-			for (AFootballerCharacter* P : SupportPool)
-				if (!Taken.Contains(P->PlayerId)) { Taken.Add(P->PlayerId); return P; }
-			return nullptr;
+			AFootballerCharacter* Nearest = nullptr;
+			float NearestGap = 2300.f;
+			for (AFootballerCharacter* P : Outfield)
+			{
+				if (P == Owner || P == Ctx.LineBreakingRunner || Taken.Contains(P->PlayerId)) continue;
+				const float Gap = FVector::Dist2D(P->GetActorLocation(), Owner->GetActorLocation()) + (P->Attributes.Role == EPlayerRole::CB ? 500.f : 0.f)
+					- (P->TacticalIntent == Intent ? 500.f : 0.f);
+				if (Gap < NearestGap) { NearestGap = Gap; Nearest = P; }
+			}
+			if (Nearest) Taken.Add(Nearest->PlayerId);
+			return Nearest;
 		};
 		Ctx.WallPassOption = PickSupport(ETacticalIntent::WallPassOption);
 		Ctx.ForwardDiagonal = PickSupport(ETacticalIntent::ForwardDiagonal);
 		Ctx.RecycleOption = PickSupport(ETacticalIntent::RecycleOption);
+		return;
 	}
 
-	if (!bTeamPossession)
+	// The line: one height for all four, dropping off with the deepest runner but not all the way to the goal.
+	RunTime[Idx] = FMath::Min(RunTime[Idx], 0.f);
+	TArray<AFootballerCharacter*> Threats;
+	float Deepest = TouchlinePitch::LengthCm;
+	for (AFootballerCharacter* P : AllPlayers)
 	{
-		TArray<AFootballerCharacter*> Threats;
-		for (AFootballerCharacter* P : AllPlayers)
-		{
-			if (IsValid(P) && !P->bSentOff && P->Team != Team && P->Attributes.Role != EPlayerRole::GK && P != Owner)
-			{
-				if (ProgressTowardAttackGoalCm(Team, P->GetActorLocation().X) < 6700.f)
-				{
-					Threats.Add(P);
-				}
-			}
-		}
-		Threats.Sort([&](const AFootballerCharacter& A, const AFootballerCharacter& B)
-		{
-			return ProgressTowardAttackGoalCm(Team, A.GetActorLocation().X) < ProgressTowardAttackGoalCm(Team, B.GetActorLocation().X);
-		});
-
-		TSet<int32> UsedThreats;
-		for (AFootballerCharacter* Def : Outfield)
-		{
-			const int32 N = Def->Attributes.SquadNumber;
-			if (!(N <= 5 || N == 7 || N == 8) || Def == Ctx.Presser || Def == Ctx.Cover) continue;
-
-			AFootballerCharacter* BestThreat = nullptr;
-			float BestMetric = FLT_MAX;
-			for (AFootballerCharacter* T : Threats)
-			{
-				if (UsedThreats.Contains(T->PlayerId)) continue;
-				const float Metric = FVector::Dist2D(Def->GetActorLocation(), T->GetActorLocation()) + FMath::Abs(Def->Attributes.HomePositionCm.Y - T->GetActorLocation().Y) * 0.3f;
-				if (Metric < BestMetric) { BestMetric = Metric; BestThreat = T; }
-			}
-			if (BestThreat)
-			{
-				Ctx.RunnerMarks.Add(Def->PlayerId, BestThreat);
-				UsedThreats.Add(BestThreat->PlayerId);
-			}
-		}
+		if (!IsOutfield(P) || P->Team == Team || P == Owner) continue;
+		Threats.Add(P);
+		Deepest = FMath::Min(Deepest, Progress(Team, P->GetActorLocation().X + P->GetVelocity().X * 0.4f));
 	}
+	float Wanted = DefensiveLine(BallU);
+	Wanted = FMath::Clamp(FMath::Min(Wanted, Deepest - 60.f), FMath::Max(550.f, Wanted - 900.f), Wanted);
+	LineCm[Idx] += FMath::Clamp(Wanted - LineCm[Idx], -640.f * DeltaTime, 420.f * DeltaTime);
 
-	const float BallProg = ProgressTowardAttackGoalCm(Team, BallLoc.X);
-	Ctx.OnsideProgressCm = FMath::Max(ComputeOffsideLineProgressCm(Team, AllPlayers) - 160.f, BallProg);
-
-	if (!bHasOwner && Ball->bHasActivePass && Ball->bPassIsLob && Ball->PassTeam != Team)
+	Threats.Sort([&](const AFootballerCharacter& A, const AFootballerCharacter& B)
 	{
-		float BestDist = FLT_MAX;
+		return Progress(Team, A.GetActorLocation().X) < Progress(Team, B.GetActorLocation().X);
+	});
+	TSet<int32> Busy;
+	for (AFootballerCharacter* Threat : Threats)
+	{
+		const FVector2D At = ToXY(Threat->GetActorLocation());
+		if (Progress(Team, At.X) > LineCm[Idx] + 1900.f) break;
+		AFootballerCharacter* Marker = nullptr;
+		float BestCost = 1300.f;
 		for (AFootballerCharacter* P : Outfield)
 		{
-			const float D = FVector::Dist2D(P->GetActorLocation(), Ball->PassTargetLocation);
-			if (D < BestDist) { BestDist = D; Ctx.LoftedContestDefender = P; }
+			if ((bManual && P == HumanSelected) || P->Attributes.SquadNumber >= 10 || P == Ctx.Presser || P == Ctx.Cover || Busy.Contains(P->PlayerId)) continue;
+			const float Cost = FVector2D::Distance(DefendPlace(P, BallXY, LineCm[Idx]), At) + FVector2D::Distance(ToXY(P->GetActorLocation()), At) * 0.4f;
+			if (Cost < BestCost) { BestCost = Cost; Marker = P; }
 		}
+		if (!Marker) continue;
+		Busy.Add(Marker->PlayerId);
+		Ctx.RunnerMarks.Add(Marker->PlayerId, Threat);
 	}
 }
 
-void UTeamTacticalCoordinator::PlanPlayerMovement(
-	AFootballerCharacter* Player,
-	const TArray<AFootballerCharacter*>& AllPlayers,
-	const AFootballBall* Ball,
-	float MatchElapsedSeconds) const
+void UTeamTacticalCoordinator::PlanPlayerMovement(AFootballerCharacter* Player, const TArray<AFootballerCharacter*>& AllPlayers, const AFootballBall* Ball)
 {
 	if (!IsValid(Player) || !IsValid(Ball) || Player->bSentOff) return;
 
 	const ETouchlineTeam Team = Player->Team;
-	const FTeamTacticalContext& Ctx = GetContext(Team);
+	const int32 Idx = TouchlinePitch::TeamIndex(Team);
+	const FTeamTacticalContext& Ctx = Contexts[Idx];
 	const float Sign = TouchlinePitch::AttackSign(Team);
-	const FVector BallLoc = Ball->GetActorLocation();
-	const FVector BallVel = Ball->GetBallVelocity();
+	const FVector2D Me = ToXY(Player->GetActorLocation());
+	const FVector2D BallXY = ToXY(Ball->GetActorLocation());
+	const float BallU = Progress(Team, BallXY.X);
+	const FVector2D OwnGoal(TouchlinePitch::OwnGoalX(Team), 0.f);
 	const AFootballerCharacter* Owner = Ball->OwnerPlayer;
-	const float BallProgCm = ProgressTowardAttackGoalCm(Team, BallLoc.X);
-	const float LaneSign = Player->Attributes.HomePositionCm.Y < 0.f ? -1.f : 1.f;
-	const float Pulse = (FMath::Sin(MatchElapsedSeconds * 0.65f + Player->PlayerId * 2.17f) + 1.f) * 0.5f;
+	const FBallArrival& Meeting = Arrivals[Player->PlayerId];
+	const ATouchlineGameMode* Match = Player->GetWorld()->GetAuthGameMode<ATouchlineGameMode>();
+	const TouchlinePitch::FDifficulty Level = Match->GetLevel(Team);
 
-	auto PointFromProgress = [&](float ProgressCm, float WorldYCm) -> FVector2D
-	{
-		const float WorldX = Team == ETouchlineTeam::Coral
-			? (ProgressCm - TouchlinePitch::HalfLengthCm)
-			: (TouchlinePitch::HalfLengthCm - ProgressCm);
-		return FVector2D(WorldX, WorldYCm);
-	};
-
-	FVector2D TargetXY(Player->Attributes.HomePositionCm.X, Player->Attributes.HomePositionCm.Y);
-	float SpeedCm = 430.f + (Player->Attributes.SquadNumber * 7 % 12) * 10.f;
+	FVector2D Target = Me;
+	float Speed = 520.f;
+	bool bAtOnce = false;	// follow the target without smoothing
 	ETacticalIntent Intent = ETacticalIntent::Shape;
 
-	if (Player->Attributes.Role == EPlayerRole::GK)
+	if (Player->Attributes.Role == EPlayerRole::GK && Owner != Player)
 	{
-		const float OwnGoalDist = ProgressTowardAttackGoalCm(Team, BallLoc.X);
-		const float DepthCm = FMath::Clamp(240.f + OwnGoalDist * 0.09f, 220.f, 640.f);
-		const float AngleWeight = FMath::Clamp(0.3f + (1.f - FMath::Clamp(OwnGoalDist / 3200.f, 0.f, 1.f)) * 0.22f, 0.28f, 0.5f);
-		TargetXY = PointFromProgress(DepthCm, FMath::Clamp(BallLoc.Y * AngleWeight, -310.f, 310.f));
-		SpeedCm = 720.f;
-
-		bool bTeammateBehindBall = false;
-		for (const AFootballerCharacter* D : AllPlayers)
-		{
-			if (IsValid(D) && !D->bSentOff && D->Team == Team && D->Attributes.Role != EPlayerRole::GK)
-			{
-				if (ProgressTowardAttackGoalCm(Team, D->GetActorLocation().X) < OwnGoalDist) { bTeammateBehindBall = true; break; }
-			}
-		}
-		const bool bSweepFree = !IsValid(Owner) || (!Ctx.bTeamHasPossession && OwnGoalDist < 1050.f && !bTeammateBehindBall);
-		if (OwnGoalDist < 1480.f && FMath::Abs(BallLoc.Y) < 1450.f && bSweepFree)
-		{
-			TargetXY = PointFromProgress(
-				FMath::Clamp(BallProgCm + Sign * BallVel.X * 0.12f, 200.f, 1080.f),
-				FMath::Clamp(BallLoc.Y + BallVel.Y * 0.12f, -1300.f, 1300.f));
-		}
+		PlanKeeper(Player, AllPlayers, Ball, Target, Speed);
+		bAtOnce = true;
 		Intent = ETacticalIntent::Keeper;
-	}
-	else if (!IsValid(Owner) && Ball->bHasActivePass && Ball->IntendedReceiver == Player)
-	{
-		TargetXY = ComputeReceivingPoint(Player, Ball);
-		SpeedCm = 780.f;
-		Intent = ETacticalIntent::Receive;
-	}
-	else if (!IsValid(Owner) && Player == Ctx.LoftedContestDefender)
-	{
-		TargetXY = FVector2D(Ball->PassTargetLocation.X, Ball->PassTargetLocation.Y);
-		SpeedCm = 760.f;
-		Intent = ETacticalIntent::Contest;
 	}
 	else if (Owner == Player)
 	{
-		const float AttackGoalX = TouchlinePitch::AttackGoalX(Team);
-		const float DistToGoal = FMath::Abs(AttackGoalX - Player->GetActorLocation().X);
-		const bool bCutInside = DistToGoal < 2900.f && FMath::Abs(Player->GetActorLocation().Y) > 1150.f;
-		TargetXY = PointFromProgress(TouchlinePitch::LengthCm - 450.f, bCutInside ? Player->GetActorLocation().Y * 0.32f : Player->Attributes.HomePositionCm.Y * 0.2f);
-		SpeedCm = TouchlinePitch::DribbleSprintCm * 0.88f;
-
-		for (const AFootballerCharacter* Opp : AllPlayers)
+		FVector2D Way(Sign, 0.f);
+		if (Player->Attributes.Role != EPlayerRole::GK) BestCarry(Player, AllPlayers, Way);
+		Target = Me + Way * (Player->Attributes.Role == EPlayerRole::GK ? 0.f : 900.f);
+		float Room = 2000.f;
+		for (const AFootballerCharacter* Q : AllPlayers)
 		{
-			if (IsValid(Opp) && !Opp->bSentOff && Opp->Team != Team && FVector::Dist2D(Player->GetActorLocation(), Opp->GetActorLocation()) < 900.f)
-			{
-				TargetXY.Y = FMath::Clamp(Player->GetActorLocation().Y + (Player->GetActorLocation().Y >= Opp->GetActorLocation().Y ? 850.f : -850.f), -2600.f, 2600.f);
-				SpeedCm = TouchlinePitch::DribbleSpeedCm * 1.04f;
-				break;
-			}
+			if (!IsValid(Q) || Q->bSentOff || Q->Team == Team) continue;
+			// Slowing down for a man who is only chasing him lets that man catch up.
+			if (Level.Poise > 0.f && FVector2D::DotProduct(ToXY(Q->GetActorLocation()) - Me, Way) < -50.f) continue;
+			Room = FMath::Min(Room, LaneDistance2D(ToXY(Q->GetActorLocation()), Me, Me + Way * 1100.f));
 		}
+		Speed = Room > 420.f ? 720.f : 500.f;
+		bAtOnce = true;
 		Intent = ETacticalIntent::Carry;
+	}
+	else if (!Owner && (Player == Ctx.Presser || Ball->IntendedReceiver == Player))
+	{
+		// Loose ball or a pass on its way. Without a chance to cut it out, arrive with the receiver, goal side.
+		Target = ToXY(Meeting.Point);
+		Speed = 850.f;
+		Intent = Ball->IntendedReceiver == Player ? ETacticalIntent::Receive : ETacticalIntent::Contest;
+		if (const AFootballerCharacter* Receiver = Ball->IntendedReceiver; Receiver && Receiver->Team != Team && Arrivals[Receiver->PlayerId].Time < Meeting.Time + Level.StepInSec)
+		{
+			const FVector2D There = ToXY(Arrivals[Receiver->PlayerId].Point);
+			Target = There + (OwnGoal - There).GetSafeNormal() * 200.f;
+			Intent = ETacticalIntent::Press;
+		}
+		if (Ball->bHasActivePass && Ball->PassTeam != Team && !Match->IsBotTeam(Ball->PassTeam) && Ball->SinceTouched < 0.28f * Level.Reaction)
+		{
+			// He has to see where a person has played it before he can set off after it.
+			Target = Me + ToXY(Player->GetVelocity()) * 0.4f;
+		}
+		bAtOnce = true;
 	}
 	else if (!Ctx.bTeamHasPossession && Player == Ctx.Presser)
 	{
-		const float DistOwn = IsValid(Owner) ? FVector::Dist2D(Player->GetActorLocation(), Owner->GetActorLocation()) : FVector::Dist2D(Player->GetActorLocation(), BallLoc);
-		const bool bGoalSide = IsValid(Owner) && ProgressTowardAttackGoalCm(Team, Player->GetActorLocation().X) <= ProgressTowardAttackGoalCm(Team, Owner->GetActorLocation().X) + 60.f;
-		if (IsValid(Owner) && bGoalSide && DistOwn > 190.f && DistOwn < 560.f)
+		// Get goal side quickly, then jockey at arm's length and wait for the ball to run loose.
+		const FVector2D Carrier = Owner ? ToXY(Owner->GetActorLocation()) : BallXY;
+		const FVector2D Moving = Owner ? ToXY(Owner->GetVelocity()) : FVector2D::ZeroVector;
+		const FVector2D GoalWay = (OwnGoal - Carrier).GetSafeNormal();
+		const float Gap = FVector2D::Distance(Me, Carrier);
+		const bool bGoalSide = FVector2D::DotProduct(Me - Carrier, GoalWay) > 40.f;
+		// Up to 2 m further off in the other half: there he shepherds, near his own goal he presses.
+		Target = Carrier + Moving * FMath::Clamp(Gap / 1500.f, 0.1f, 0.6f) + GoalWay * ((Gap < 450.f ? 150.f : 210.f) + Level.StandOffCm + 200.f * (1.f - Level.Pressing) * FMath::Clamp((BallU - 4500.f) / 2500.f, 0.f, 1.f));
+		Speed = bGoalSide && Gap < 450.f ? 560.f : 850.f;
+		if (!bGoalSide && Gap < 320.f && Owner)
 		{
-			TargetXY = FVector2D(
-				FMath::Clamp(Owner->GetActorLocation().X - Sign * 210.f, -TouchlinePitch::HalfLengthCm + 150.f, TouchlinePitch::HalfLengthCm - 150.f),
-				FMath::Clamp(Owner->GetActorLocation().Y + FMath::Clamp(-Owner->GetActorLocation().Y * 0.22f, -140.f, 140.f), -TouchlinePitch::HalfWidthCm + 150.f, TouchlinePitch::HalfWidthCm - 150.f));
-			SpeedCm = 620.f;
+			// No legal tackle through his back: go round the ball side.
+			const FVector2D Forward = ToXY(Owner->GetActorForwardVector()).GetSafeNormal();
+			const FVector2D Side(-Forward.Y, Forward.X);
+			Target = Carrier + Side * (FVector2D::DotProduct(Side, Me - Carrier) >= 0.f ? 150.f : -150.f) + Forward * 80.f;
 		}
-		else
-		{
-			const FVector RefVel = IsValid(Owner) ? Owner->GetVelocity() : BallVel;
-			TargetXY = FVector2D(
-				FMath::Clamp(BallLoc.X + RefVel.X * 0.18f - Sign * (IsValid(Owner) ? 160.f : 0.f), -TouchlinePitch::HalfLengthCm + 150.f, TouchlinePitch::HalfLengthCm - 150.f),
-				FMath::Clamp(BallLoc.Y + RefVel.Y * 0.18f, -TouchlinePitch::HalfWidthCm + 150.f, TouchlinePitch::HalfWidthCm - 150.f));
-			SpeedCm = 680.f;
-		}
-		// Behind a nearby carrier there is no legal tackle, so curve round to the ball side first.
-		if (IsValid(Owner) && DistOwn < 320.f)
-		{
-			const FVector2D Fwd(Owner->GetActorForwardVector().GetSafeNormal2D());
-			const FVector2D Offset(Player->GetActorLocation() - Owner->GetActorLocation());
-			if (FVector2D::DotProduct(Fwd, Offset.GetSafeNormal()) < -0.45f)
-			{
-				const FVector2D Side(-Fwd.Y, Fwd.X);
-				const float SideSign = FVector2D::DotProduct(Side, Offset) >= 0.f ? 1.f : -1.f;
-				TargetXY = FVector2D(Owner->GetActorLocation()) + Side * SideSign * 150.f + Fwd * 60.f;
-				SpeedCm = 680.f;
-			}
-		}
+		bAtOnce = true;
 		Intent = ETacticalIntent::Press;
 	}
 	else if (!Ctx.bTeamHasPossession && Player == Ctx.Cover)
 	{
-		TargetXY = FVector2D(
-			FMath::Clamp(BallLoc.X - Sign * 680.f, -TouchlinePitch::HalfLengthCm + 360.f, TouchlinePitch::HalfLengthCm - 360.f),
-			FMath::Clamp(BallLoc.Y + FMath::Clamp(-BallLoc.Y * 0.28f, -380.f, 380.f) + LaneSign * 260.f, -TouchlinePitch::HalfWidthCm + 450.f, TouchlinePitch::HalfWidthCm - 450.f));
-		SpeedCm = 550.f;
+		Target = BallXY + (OwnGoal - BallXY).GetSafeNormal() * FMath::Min(FMath::Lerp(700.f, 420.f, Level.Pressing), FVector2D::Distance(OwnGoal, BallXY) * 0.5f);
+		Target.Y += FMath::Sign(Player->Attributes.HomePositionCm.Y) * 180.f;
+		Speed = 700.f;
 		Intent = ETacticalIntent::Cover;
 	}
 	else if (Ctx.bTeamHasPossession)
 	{
-		if (Player->PassAndMoveTimer > 0.f)
+		if (Player == Ctx.LineBreakingRunner)
 		{
-			TargetXY = FVector2D(Player->PassAndMoveTargetCm.X, Player->PassAndMoveTargetCm.Y);
-			SpeedCm = 730.f;
-			Intent = ETacticalIntent::PassAndMove;
-		}
-		else if (IsValid(Owner) && Player == Ctx.LineBreakingRunner && BallProgCm > 2200.f && BallProgCm < 8800.f)
-		{
-			const float Channel = Player->Attributes.HomePositionCm.Y < 0.f ? -1.f : 1.f;
-			TargetXY = FVector2D(
-				Owner->GetActorLocation().X + Sign * FMath::Clamp(1450.f + FMath::Max(0.f, Sign * Owner->GetVelocity().X), 1450.f, 2050.f),
-				FMath::Clamp(Owner->GetActorLocation().Y + Channel * (950.f + FMath::Abs(Owner->GetActorLocation().Y) * 0.15f), -TouchlinePitch::HalfWidthCm + 550.f, TouchlinePitch::HalfWidthCm - 550.f));
-			SpeedCm = 780.f;
+			Target = RunTarget[Idx];
+			Speed = 860.f;
+			bAtOnce = true;
 			Intent = ETacticalIntent::LineBreakingRun;
-		}
-		else if (IsValid(Owner) && (Player == Ctx.WallPassOption || Player == Ctx.ForwardDiagonal || Player == Ctx.RecycleOption))
-		{
-			const float Side = Player->Attributes.HomePositionCm.Y < Owner->GetActorLocation().Y ? -1.f : 1.f;
-			FVector2D Base;
-			if (Player == Ctx.WallPassOption)
-			{
-				Base = FVector2D(Owner->GetActorLocation().X - Sign * 180.f, Owner->GetActorLocation().Y + Side * 740.f);
-				SpeedCm = 520.f;
-				Intent = ETacticalIntent::WallPassOption;
-			}
-			else if (Player == Ctx.ForwardDiagonal)
-			{
-				Base = FVector2D(Owner->GetActorLocation().X + Sign * 900.f, Owner->GetActorLocation().Y + Side * 580.f);
-				SpeedCm = 640.f;
-				Intent = ETacticalIntent::ForwardDiagonal;
-			}
-			else
-			{
-				Base = FVector2D(Owner->GetActorLocation().X - Sign * 1150.f, Owner->GetActorLocation().Y - Side * 480.f);
-				SpeedCm = 520.f;
-				Intent = ETacticalIntent::RecycleOption;
-			}
-			TargetXY = ChooseOpenPosition(Player, { Base, Base + FVector2D(-Sign * 240.f, Side * 320.f), Base + FVector2D(Sign * 280.f, -Side * 300.f) }, Owner, AllPlayers);
 		}
 		else
 		{
-			float U = BallProgCm;
-			float Y = Player->Attributes.HomePositionCm.Y;
-			const int32 N = Player->Attributes.SquadNumber;
-			const bool bFlankCross = BallProgCm > 6600.f && FMath::Abs(BallLoc.Y) > 1350.f;
-
-			if (N <= 5)
+			const bool bSupport = Owner && (Player == Ctx.WallPassOption || Player == Ctx.ForwardDiagonal || Player == Ctx.RecycleOption);
+			if (bSupport)
 			{
-				U = FMath::Clamp(BallProgCm - 2850.f, 950.f, 6500.f) + (Player->Attributes.Role == EPlayerRole::CB ? -120.f : 200.f);
-				Y = Player->Attributes.HomePositionCm.Y * 0.94f + BallLoc.Y * 0.12f;
-				if (Player->Attributes.Role != EPlayerRole::CB && BallProgCm > 4300.f && LaneSign * BallLoc.Y > 800.f)
+				const FVector2D Carrier = ToXY(Owner->GetActorLocation());
+				const float Side = Player->Attributes.HomePositionCm.Y < Carrier.Y ? -1.f : 1.f;
+				if (Player == Ctx.WallPassOption)
 				{
-					U = BallProgCm - 300.f + Pulse * 1050.f;
-					Y = LaneSign * (TouchlinePitch::HalfWidthCm - 550.f);
-					Intent = ETacticalIntent::Overlap;
+					Target = Carrier + FVector2D(Sign * 100.f, Side * 950.f);
+					Intent = ETacticalIntent::WallPassOption;
 				}
-			}
-			else if (N == 6 || N == 9)
-			{
-				U = FMath::Clamp(BallProgCm + 350.f + Pulse * 950.f, 3000.f, TouchlinePitch::LengthCm - 650.f);
-				Y = LaneSign * (TouchlinePitch::HalfWidthCm - 580.f);
-				if (bFlankCross && LaneSign * BallLoc.Y < 0.f)
+				else if (Player == Ctx.ForwardDiagonal)
 				{
-					U = TouchlinePitch::LengthCm - 880.f;
-					Y = LaneSign * 460.f;
-				}
-				Intent = ETacticalIntent::WideRun;
-			}
-			else if (N == 7 || N == 8)
-			{
-				const bool bForward = (N == 8 && Pulse > 0.4f);
-				U = FMath::Clamp(BallProgCm + (bForward ? 450.f : -1000.f), 1600.f, TouchlinePitch::LengthCm - 1050.f);
-				Y = FMath::Clamp(BallLoc.Y + LaneSign * (950.f + 250.f * Pulse), -TouchlinePitch::HalfWidthCm + 1050.f, TouchlinePitch::HalfWidthCm - 1050.f);
-				Intent = bForward ? ETacticalIntent::SupportRun : ETacticalIntent::ShowForPass;
-			}
-			else
-			{
-				const float Run = (FMath::Sin(MatchElapsedSeconds * 0.7f + (N == 10 ? 0.f : PI)) + 1.f) * 0.5f;
-				if (bFlankCross)
-				{
-					U = N == 10 ? TouchlinePitch::LengthCm - 640.f : TouchlinePitch::LengthCm - 940.f;
-					Y = (N == 10 ? -340.f : 340.f);
-					Intent = ETacticalIntent::ChannelRun;
+					Target = Carrier + FVector2D(Sign * 1150.f, Side * 650.f);
+					Intent = ETacticalIntent::ForwardDiagonal;
 				}
 				else
 				{
-					U = FMath::Clamp(BallProgCm + (Run > 0.45f ? 1350.f + Run * 650.f : 150.f), 4300.f, TouchlinePitch::LengthCm - 480.f);
-					Y = LaneSign * (750.f + 550.f * Run) + BallLoc.Y * 0.19f;
-					Intent = Run > 0.45f ? ETacticalIntent::ChannelRun : ETacticalIntent::DropForPass;
+					Target = Carrier + FVector2D(-Sign * 1100.f, -Side * 550.f);
+					Intent = ETacticalIntent::RecycleOption;
 				}
+				// Nobody leaves his part of the pitch altogether to help.
+				ETacticalIntent Unused;
+				Target = FMath::Lerp(Target, AttackPlace(Player, BallXY, Ctx.OnsideProgressCm, Unused), 0.3f);
+				Speed = 640.f;
 			}
-
-			const FVector2D Base = PointFromProgress(U, Y);
-			TargetXY = ChooseOpenPosition(Player, { Base, PointFromProgress(U - 320.f, Y + LaneSign * 320.f), PointFromProgress(U + 350.f, Y - LaneSign * 350.f) }, Owner, AllPlayers);
-			SpeedCm = (Intent == ETacticalIntent::ChannelRun || Intent == ETacticalIntent::Overlap) ? 750.f : 450.f + (N * 7 % 12) * 10.f;
+			else
+			{
+				Target = AttackPlace(Player, BallXY, Ctx.OnsideProgressCm, Intent);
+				Speed = Intent == ETacticalIntent::Overlap || Intent == ETacticalIntent::ChannelRun ? 760.f : 600.f;
+			}
+			if (Player->PassAndMoveTimer > 2.2f && Intent != ETacticalIntent::RecycleOption)
+			{
+				Target = ToXY(Player->PassAndMoveTargetCm);
+				Speed = 760.f;
+				Intent = ETacticalIntent::PassAndMove;
+			}
+			const float Out = Target.Y < 0.f ? -1.f : 1.f;
+			Target = ChooseOpenPosition(Player, { Target, Target + FVector2D(-Sign * 350.f, Out * 300.f), Target + FVector2D(Sign * 350.f, -Out * 300.f),
+				Target + FVector2D(0.f, 450.f), Target - FVector2D(0.f, 450.f) }, Owner, AllPlayers);
+			if (Progress(Team, Target.X) > Ctx.OnsideProgressCm - 40.f) Target = FromProgress(Team, Ctx.OnsideProgressCm - 60.f, Target.Y);
 		}
 	}
 	else
 	{
-		const float Back = FMath::Clamp(BallProgCm - 1250.f, 800.f, 5800.f);
-		const float Depth = Player->Attributes.SquadNumber <= 5 ? 0.f : (Player->Attributes.SquadNumber <= 9 ? 1250.f : 2550.f);
-		TargetXY = PointFromProgress(
-			FMath::Clamp(Back + Depth + (Player->Attributes.SquadNumber % 2 ? 120.f : -120.f), 450.f, TouchlinePitch::LengthCm - 650.f),
-			Player->Attributes.HomePositionCm.Y * 0.78f + BallLoc.Y * 0.25f);
-
-		if (const TObjectPtr<AFootballerCharacter>* FoundMark = Ctx.RunnerMarks.Find(Player->PlayerId))
+		Target = DefendPlace(Player, BallXY, LineCm[Idx]);
+		Speed = 620.f;
+		if (const TObjectPtr<AFootballerCharacter>* Found = Ctx.RunnerMarks.Find(Player->PlayerId))
 		{
-			if (IsValid(*FoundMark))
-			{
-				const AFootballerCharacter* Mark = *FoundMark;
-				const float Weight = ProgressTowardAttackGoalCm(Team, Mark->GetActorLocation().X) < 4000.f ? 0.76f : 0.45f;
-				const float Sx = FMath::Lerp(Mark->GetActorLocation().X - Sign * 260.f, BallLoc.X, 0.14f);
-				const float Sy = FMath::Lerp(Mark->GetActorLocation().Y, BallLoc.Y, 0.14f);
-				TargetXY.X += (Sx - TargetXY.X) * Weight;
-				TargetXY.Y += (Sy - TargetXY.Y) * Weight;
-				Intent = ETacticalIntent::TrackRunner;
-			}
+			const FVector2D Mark = ToXY((*Found)->GetActorLocation()) + ToXY((*Found)->GetVelocity()) * 0.3f;
+			const FVector2D GoalSide = Mark + (OwnGoal - Mark).GetSafeNormal() * 140.f;
+			// Close to goal stay with the man. Further out hold the line and only shade towards him.
+			const float Tight = FMath::GetMappedRangeValueClamped(FVector2D(4500.f, 2300.f), FVector2D(0.35f, CVarTight.GetValueOnGameThread()), BallU) + 0.4f * Level.Pressing;
+			const bool bBack = Player->Attributes.SquadNumber <= 5;
+			Target.Y = FMath::Lerp(Target.Y, GoalSide.Y, Tight);
+			const float MarkU = Progress(Team, GoalSide.X);
+			const float U = Progress(Team, Target.X);
+			Target.X = FromProgress(Team, bBack ? FMath::Lerp(U, FMath::Min(U, MarkU), BallU < 2600.f ? 1.f : 0.25f) : FMath::Lerp(U, MarkU, Tight * 0.7f), 0.f).X;
+			Intent = ETacticalIntent::TrackRunner;
 		}
-	}
-
-	if (Ctx.bTeamHasPossession && Player->Attributes.Role != EPlayerRole::GK &&
-		Intent != ETacticalIntent::Receive && Intent != ETacticalIntent::Carry && Intent != ETacticalIntent::PassAndMove)
-	{
-		const float U = ProgressTowardAttackGoalCm(Team, TargetXY.X);
-		if (U > Ctx.OnsideProgressCm)
+		// Recovering is worth a sprint.
+		if (Progress(Team, Me.X) > Progress(Team, Target.X) + 500.f) Speed = 850.f;
+		if (BallU > 2300.f)
 		{
-			TargetXY = PointFromProgress(Ctx.OnsideProgressCm - 30.f, FMath::Clamp(TargetXY.Y + LaneSign * 220.f, -TouchlinePitch::HalfWidthCm + 300.f, TouchlinePitch::HalfWidthCm - 300.f));
+			const FVector2D Away = Target - BallXY;
+			if (Away.Size() < KeepClear) Target = BallXY + (Away.IsNearlyZero() ? (OwnGoal - BallXY) : Away).GetSafeNormal() * KeepClear;
 		}
 	}
 
 	Player->TacticalIntent = Intent;
-	const float Resp = (Intent == ETacticalIntent::Receive || Intent == ETacticalIntent::Press || Intent == ETacticalIntent::Keeper || Intent == ETacticalIntent::Contest) ? 0.78f : 0.48f;
-	const FVector NextTarget(
-		FMath::Clamp(FMath::Lerp(Player->TacticalTargetCm.X, TargetXY.X, Resp), -TouchlinePitch::HalfLengthCm + 120.f, TouchlinePitch::HalfLengthCm - 120.f),
-		FMath::Clamp(FMath::Lerp(Player->TacticalTargetCm.Y, TargetXY.Y, Resp), -TouchlinePitch::HalfWidthCm + 150.f, TouchlinePitch::HalfWidthCm - 150.f),
-		0.f
-	);
-	Player->TacticalTargetCm = NextTarget;
-	Player->TacticalTargetSpeedCm = SpeedCm;
-	Player->PlanRefreshTimer = 0.45f + (Player->PlayerId * 13 % 37) / 100.f;
-}
-
-AFootballerCharacter* UTeamTacticalCoordinator::FindBestPassTarget(
-	const AFootballerCharacter* Passer,
-	EKickKind Kind,
-	const FVector2D& AimWorldDir,
-	float Power,
-	const TArray<AFootballerCharacter*>& AllPlayers,
-	const AFootballBall* Ball) const
-{
-	if (!IsValid(Passer)) return nullptr;
-
-	const ETouchlineTeam Team = Passer->Team;
-	const float Sign = TouchlinePitch::AttackSign(Team);
-	const float AttackGoalX = TouchlinePitch::AttackGoalX(Team);
-
-	FVector2D Dir = AimWorldDir;
-	if (Dir.Size() < 0.12f)
-	{
-		const FVector Fwd = Passer->GetActorForwardVector().GetSafeNormal2D();
-		Dir = FVector2D(Fwd.X, Fwd.Y);
-	}
-	Dir.Normalize();
-
-	const float DesiredDistSim = Kind == EKickKind::Lob ? (140.f + Power * 330.f) : (Kind == EKickKind::Through ? (110.f + Power * 260.f) : (42.f + Power * 215.f));
-	const float MaxRangeSim = Kind == EKickKind::Lob ? (310.f + Power * 370.f) : (Kind == EKickKind::Through ? (240.f + Power * 240.f) : (185.f + Power * 285.f));
-	const float HardRangeSim = Kind == EKickKind::Lob ? 680.f : 490.f;
-
-	const TSet<int32> Flagged = (IsValid(Ball) && !Ball->bDirectRestart)
-		? ComputeOffsidePlayerIds(Team, Passer, AllPlayers, Ball)
-		: TSet<int32>();
-
-	struct FCandidate
-	{
-		AFootballerCharacter* Player = nullptr;
-		float DistSim = 0.f;
-		float Dot = 0.f;
-		float Rank = -FLT_MAX;
-		bool bOffside = false;
-	};
-
-	TArray<FCandidate> Candidates;
-	const FVector2D PasserXY(Passer->GetActorLocation().X, Passer->GetActorLocation().Y);
-
-	for (AFootballerCharacter* Q : AllPlayers)
-	{
-		if (!IsValid(Q) || Q->bSentOff || Q->Team != Team || Q == Passer || Q->Attributes.Role == EPlayerRole::GK) continue;
-
-		const FVector2D FutureXY = FVector2D(Q->GetActorLocation().X, Q->GetActorLocation().Y) + FVector2D(Q->GetVelocity().X, Q->GetVelocity().Y) * 0.22f;
-		const float DistSim = FVector2D::Distance(PasserXY, FutureXY) / TouchlinePitch::SimToCm;
-		if (DistSim < 18.f || DistSim > HardRangeSim) continue;
-		if (Kind == EKickKind::Lob && DistSim < 80.f) continue;
-
-		const FVector2D ToTarget = (FutureXY - PasserXY).GetSafeNormal();
-		const float Dot = FVector2D::DotProduct(ToTarget, Dir);
-		const float ConeBonus = Dot > 0.82f ? 240.f : (Dot > 0.55f ? 120.f : 0.f);
-		const float OverBudget = FMath::Max(0.f, DistSim - MaxRangeSim);
-		const float DistFit = -FMath::Abs(DistSim - DesiredDistSim) * (Power < 0.45f ? 1.1f : 0.7f) - OverBudget * 2.3f;
-		const float ForwardSpeedSim = (Sign * Q->GetVelocity().X) / TouchlinePitch::SimToCm;
-		const float RunBonus = (Q->TacticalIntent == ETacticalIntent::LineBreakingRun || Q->TacticalIntent == ETacticalIntent::Overlap || Q->TacticalIntent == ETacticalIntent::ChannelRun) ? 65.f : 0.f;
-		const float SupportBonus = (Kind == EKickKind::Pass && (Q->TacticalIntent == ETacticalIntent::WallPassOption || Q->TacticalIntent == ETacticalIntent::ForwardDiagonal)) ? 42.f : 0.f;
-		const float BoxBonus = (Kind == EKickKind::Lob && FMath::Abs(Q->GetActorLocation().X - AttackGoalX) < 2200.f && FMath::Abs(Q->GetActorLocation().Y) < 1800.f) ? 115.f : 0.f;
-		const bool bOff = Flagged.Contains(Q->PlayerId);
-		const float OffPenalty = bOff ? 520.f : 0.f;
-
-		const float Rank = Dot * 470.f + ConeBonus + DistFit + PassSpaceScore(Passer, FutureXY, AllPlayers) * 0.85f
-			- LaneInterceptionRisk(Passer, FutureXY, AllPlayers)
-			+ (Kind == EKickKind::Through ? FMath::Max(0.f, ForwardSpeedSim) * 1.35f + RunBonus : 0.f)
-			+ SupportBonus + BoxBonus - OffPenalty;
-
-		Candidates.Add({ Q, DistSim, Dot, Rank, bOff });
-	}
-
-	Candidates.Sort([](const FCandidate& A, const FCandidate& B) { return A.Rank > B.Rank; });
-
-	bool bHasOnsideCone = false;
-	for (const FCandidate& C : Candidates)
-	{
-		if (C.Dot > 0.35f && !C.bOffside && C.DistSim <= MaxRangeSim * 1.35f) { bHasOnsideCone = true; break; }
-	}
-
-	for (const FCandidate& C : Candidates)
-	{
-		if (bHasOnsideCone && C.bOffside) continue;
-		if (C.Dot > 0.35f && C.DistSim <= MaxRangeSim * 1.15f) return C.Player;
-	}
-	for (const FCandidate& C : Candidates)
-	{
-		if (bHasOnsideCone && C.bOffside) continue;
-		if (C.Dot > 0.35f) return C.Player;
-	}
-	return Candidates.Num() > 0 ? Candidates[0].Player : nullptr;
-}
-
-float UTeamTacticalCoordinator::ComputeSwitchScore(
-	ETouchlineTeam Team,
-	const AFootballerCharacter* Candidate,
-	const FVector2D& PredictedBallXY,
-	const AFootballerCharacter* BallOwner,
-	const AFootballBall* Ball) const
-{
-	const FVector2D PXY(Candidate->GetActorLocation().X, Candidate->GetActorLocation().Y);
-	const float DBallSim = FVector2D::Distance(PXY, PredictedBallXY) / TouchlinePitch::SimToCm;
-	const float InterceptTime = DBallSim / (58.f + Candidate->Attributes.Pace * 16.f);
-	const bool bGoalSide = Team == ETouchlineTeam::Sky
-		? (PXY.X >= PredictedBallXY.X - 180.f)
-		: (PXY.X <= PredictedBallXY.X + 180.f);
-	const float GoalSideBonus = bGoalSide ? -46.f : 52.f;
-
-	const FVector2D PVel(Candidate->GetVelocity().X, Candidate->GetVelocity().Y);
-	const float Closing = FVector2D::DotProduct(PredictedBallXY - PXY, PVel) > 0.f ? -14.f : 0.f;
-	const float BehindCarrier = (IsValid(BallOwner) && BallOwner->Team != Team &&
-		(Team == ETouchlineTeam::Sky ? PXY.X < BallOwner->GetActorLocation().X - 140.f : PXY.X > BallOwner->GetActorLocation().X + 140.f)) ? 38.f : 0.f;
-
-	const float LobIntercept = (IsValid(Ball) && Ball->bHasActivePass && Ball->PassTeam != Team && Ball->bPassIsLob)
-		? (FVector2D::Distance(PXY, ToXY(Ball->PassTargetLocation)) / TouchlinePitch::SimToCm) * 0.25f : 0.f;
-
-	const float OwnGoalX = TouchlinePitch::OwnGoalX(Team);
-	const float NearBallBonus = (IsValid(Ball) && FVector::Dist2D(Ball->GetActorLocation(), Candidate->GetActorLocation()) < 300.f) ? -8.f : 0.f;
-
-	return DBallSim + InterceptTime * 10.f + GoalSideBonus + Closing + BehindCarrier + LobIntercept
-		+ (FMath::Abs(PXY.X - OwnGoalX) / TouchlinePitch::SimToCm) * 0.03f + NearBallBonus;
+	// Whoever has to come back onside does it without delay.
+	bAtOnce |= Ctx.bTeamHasPossession && Player != Owner && Progress(Team, Player->TacticalTargetCm.X) > Ctx.OnsideProgressCm && Progress(Team, Target.X) <= Ctx.OnsideProgressCm;
+	const float Follow = bAtOnce ? 1.f : 0.55f;
+	Player->TacticalTargetCm = FVector(
+		FMath::Clamp(FMath::Lerp(Player->TacticalTargetCm.X, Target.X, Follow), -TouchlinePitch::HalfLengthCm + 60.f, TouchlinePitch::HalfLengthCm - 60.f),
+		FMath::Clamp(FMath::Lerp(Player->TacticalTargetCm.Y, Target.Y, Follow), -TouchlinePitch::HalfWidthCm + 60.f, TouchlinePitch::HalfWidthCm - 60.f), 0.f);
+	Player->TacticalTargetSpeedCm = Speed;
+	Player->PlanRefreshTimer = bAtOnce ? 0.f : 0.18f + (Player->PlayerId * 13 % 10) / 100.f;
 }
 
 AFootballerCharacter* UTeamTacticalCoordinator::FindBestDefenderForSwitch(
 	ETouchlineTeam Team,
-	const AFootballerCharacter* ExcludePlayer,
-	const FVector2D& StickWorldDir,
 	const TArray<AFootballerCharacter*>& AllPlayers,
 	const AFootballBall* Ball,
-	const AFootballerCharacter* CurrentSelected) const
+	const TArray<const AFootballerCharacter*>& Except) const
 {
-	if (!IsValid(Ball)) return nullptr;
-
-	const bool bHasDir = StickWorldDir.Size() > 0.35f;
-	const FVector2D UnitDir = bHasDir ? StickWorldDir.GetSafeNormal() : FVector2D::ZeroVector;
-	const FVector BallLoc = Ball->GetActorLocation();
-	const FVector BallVel = Ball->GetBallVelocity();
-	const float LookAhead = (Ball->bHasActivePass && Ball->bPassIsLob) ? 0.45f : 0.26f;
-
-	const FVector2D PredXY = (Ball->bHasActivePass && Ball->bPassIsLob && Ball->PassTeam != Team)
-		? FMath::Lerp(FVector2D(BallLoc.X, BallLoc.Y), ToXY(Ball->PassTargetLocation), 0.5f)
-		: FVector2D(
-			FMath::Clamp(BallLoc.X + BallVel.X * LookAhead, -TouchlinePitch::HalfLengthCm + 200.f, TouchlinePitch::HalfLengthCm - 200.f),
-			FMath::Clamp(BallLoc.Y + BallVel.Y * LookAhead, -TouchlinePitch::HalfWidthCm + 200.f, TouchlinePitch::HalfWidthCm - 200.f));
-
 	AFootballerCharacter* Best = nullptr;
-	float BestScore = FLT_MAX;
-
+	float BestTime = FLT_MAX;
 	for (AFootballerCharacter* P : AllPlayers)
 	{
-		if (!IsValid(P) || P->bSentOff || P->Team != Team || P->Attributes.Role == EPlayerRole::GK || P == ExcludePlayer) continue;
+		if (!IsOutfield(P) || P->IsDown() || P->Team != Team || Except.Contains(P)) continue;
+		const float Time = TimeToAffectPlay(P, Ball);
+		if (Time < BestTime) { BestTime = Time; Best = P; }
+	}
+	return Best;
+}
 
-		if (bHasDir && IsValid(CurrentSelected))
-		{
-			const FVector2D Delta = FVector2D(P->GetActorLocation().X - CurrentSelected->GetActorLocation().X, P->GetActorLocation().Y - CurrentSelected->GetActorLocation().Y);
-			const float DCur = Delta.Size();
-			if (DCur < 120.f) continue;
-			const float Dot = FVector2D::DotProduct(Delta / DCur, UnitDir);
-			if (Dot < 0.35f) continue;
-			const float Score = (DCur / TouchlinePitch::SimToCm) * (1.45f - Dot) + (FVector2D::Distance(ToXY(P->GetActorLocation()), PredXY) / TouchlinePitch::SimToCm) * 0.18f;
-			if (Score < BestScore) { BestScore = Score; Best = P; }
-		}
-		else
-		{
-			const float Score = ComputeSwitchScore(Team, P, PredXY, Ball->OwnerPlayer, Ball);
-			if (Score < BestScore) { BestScore = Score; Best = P; }
-		}
+AFootballerCharacter* UTeamTacticalCoordinator::FindTeamMateTowards(const AFootballerCharacter* From, const FVector2D& Way, const TArray<AFootballerCharacter*>& AllPlayers)
+{
+	AFootballerCharacter* Best = nullptr;
+	float BestCost = FLT_MAX;
+	for (AFootballerCharacter* P : AllPlayers)
+	{
+		if (!IsOutfield(P) || P->IsDown() || P->Team != From->Team || P == From) continue;
+		const FVector2D Delta = ToXY(P->GetActorLocation() - From->GetActorLocation());
+		const float Off = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector2D::DotProduct(Delta.GetSafeNormal(), Way.GetSafeNormal()), -1.0, 1.0)));
+		if (Off > 70.f) continue;
+		// Fifteen degrees weigh as much as 25 m.
+		const float Cost = Off / 15.f + Delta.Size() / 2500.f;
+		if (Cost < BestCost) { BestCost = Cost; Best = P; }
 	}
 	return Best;
 }
@@ -798,7 +684,7 @@ float UTeamTacticalCoordinator::ComputeOffsideLineProgressCm(
 	{
 		if (IsValid(Q) && !Q->bSentOff && Q->Team != AttackingTeam)
 		{
-			DefenderProgress.Add(ProgressTowardAttackGoalCm(AttackingTeam, Q->GetActorLocation().X));
+			DefenderProgress.Add(Progress(AttackingTeam, Q->GetActorLocation().X));
 		}
 	}
 	DefenderProgress.Sort([](float A, float B) { return A > B; });
@@ -814,14 +700,14 @@ TSet<int32> UTeamTacticalCoordinator::ComputeOffsidePlayerIds(
 	TSet<int32> OutIds;
 	if (!IsValid(Ball)) return OutIds;
 
-	const float BallProg = ProgressTowardAttackGoalCm(AttackingTeam, Ball->GetActorLocation().X);
-	const float LineCm = FMath::Max3(ComputeOffsideLineProgressCm(AttackingTeam, AllPlayers), BallProg, TouchlinePitch::HalfLengthCm);
+	const float BallProg = Progress(AttackingTeam, Ball->GetActorLocation().X);
+	const float Offside = FMath::Max3(ComputeOffsideLineProgressCm(AttackingTeam, AllPlayers), BallProg, TouchlinePitch::HalfLengthCm);
 
 	for (const AFootballerCharacter* Q : AllPlayers)
 	{
 		if (IsValid(Q) && !Q->bSentOff && Q->Team == AttackingTeam && Q != Passer)
 		{
-			if (ProgressTowardAttackGoalCm(AttackingTeam, Q->GetActorLocation().X) > LineCm + 30.f)
+			if (Progress(AttackingTeam, Q->GetActorLocation().X) > Offside + 30.f)
 			{
 				OutIds.Add(Q->PlayerId);
 			}
@@ -830,149 +716,149 @@ TSet<int32> UTeamTacticalCoordinator::ComputeOffsidePlayerIds(
 	return OutIds;
 }
 
-void UTeamTacticalCoordinator::EvaluateCpuCarrierDecision(
-	AFootballerCharacter* Carrier,
+void UTeamTacticalCoordinator::PlanRestart(
+	ESetPieceKind Kind,
+	ETouchlineTeam Team,
+	const FVector& Spot,
+	const AFootballerCharacter* Taker,
 	const TArray<AFootballerCharacter*>& AllPlayers,
-	AFootballBall* Ball,
-	ECpuDifficulty Difficulty,
-	float MatchElapsedSeconds,
-	FMatchStats& InOutStats,
-	ATouchlineGameMode* GameMode)
+	TMap<int32, FVector>& OutPlaces) const
 {
-	if (!IsValid(Carrier) || !IsValid(Ball) || Ball->OwnerPlayer != Carrier || Carrier->ActionCooldown > 0.f) return;
+	const FVector2D BallXY = ToXY(Spot);
+	const float SpotU = Progress(Team, Spot.X);
+	const float End = TouchlinePitch::LengthCm;
+	const float SpotSide = Spot.Y < 0.f ? -1.f : 1.f;
+	const ETouchlineTeam Other = Team == ETouchlineTeam::Coral ? ETouchlineTeam::Sky : ETouchlineTeam::Coral;
+	const bool bIntoBox = Kind == ESetPieceKind::Corner || (Kind == ESetPieceKind::FreeKick && SpotU > End - 4200.f);
+	const bool bShot = Kind == ESetPieceKind::FreeKick && FVector2D::Distance(BallXY, FVector2D(TouchlinePitch::AttackGoalX(Team), 0.f)) < 2900.f;
+	const float LineU = bIntoBox ? FMath::Min(End - 850.f, FMath::Max(SpotU, End - 1650.f)) : 0.f;
+	const float OnsideU = FMath::Max3(ComputeOffsideLineProgressCm(Team, AllPlayers), SpotU, TouchlinePitch::HalfLengthCm);
+	TArray<TPair<const AFootballerCharacter*, FVector2D>> Attackers;
+	TMap<int32, FVector2D> Places;
 
-	const float Sign = TouchlinePitch::AttackSign(Carrier->Team);
-	const float DiffScale = TouchlinePitch::DifficultyScale(Difficulty);
-
-	if (Carrier->Attributes.Role == EPlayerRole::GK)
+	for (const AFootballerCharacter* P : AllPlayers)
 	{
-		if (Carrier->KeeperHoldTime > 0.72f)
+		if (!IsOutfield(P) || P->Team != Team || P == Taker) continue;
+		const int32 N = P->Attributes.SquadNumber;
+		const float Side = P->Attributes.HomePositionCm.Y < 0.f ? -1.f : 1.f;
+		ETacticalIntent Unused;
+		FVector2D At = AttackPlace(P, BallXY, OnsideU, Unused);
+		if (Kind == ESetPieceKind::Penalty)
 		{
-			AFootballerCharacter* DummySwitch = nullptr;
-			Carrier->TryExecuteKick(EKickKind::Pass, FVector2D(Sign, 0.f), 0.45f, false, Ball, AllPlayers, this, InOutStats, DummySwitch);
+			At = FromProgress(Team, N <= 5 ? 6000.f : End - 1900.f - (N % 2) * 250.f, N <= 5 ? P->Attributes.HomePositionCm.Y * 0.5f : (N - 8.f) * 420.f);
 		}
-		return;
-	}
-
-	if (Carrier->CpuDecisionTimer > 0.f) return;
-	Carrier->CpuDecisionTimer = (0.56f + ((Carrier->Attributes.SquadNumber * 7) % 29) / 100.f) / DiffScale;
-
-	const float AttackGoalX = TouchlinePitch::AttackGoalX(Carrier->Team);
-	const float DistToGoal = FMath::Abs(Carrier->GetActorLocation().X - AttackGoalX);
-
-	bool bUnderPressure = false;
-	for (const AFootballerCharacter* Q : AllPlayers)
-	{
-		if (!IsValid(Q) || Q->bSentOff || Q->Team == Carrier->Team) continue;
-		const float D = FVector::Dist2D(Carrier->GetActorLocation(), Q->GetActorLocation());
-		if (D < 560.f || (D < 840.f && Sign * (Q->GetActorLocation().X - Carrier->GetActorLocation().X) > -100.f))
+		else if (bIntoBox)
 		{
-			bUnderPressure = true;
-			break;
+			// Big men attack near post, middle and far post; two wait on the edge, two stay at home.
+			switch (N)
+			{
+			case 10: At = FromProgress(Team, LineU + 200.f, SpotSide * 260.f); break;
+			case 11: At = FromProgress(Team, LineU, -SpotSide * 60.f); break;
+			case 3: At = FromProgress(Team, LineU - 60.f, -SpotSide * 420.f); break;
+			case 4: At = FromProgress(Team, LineU - 220.f, SpotSide * 120.f); break;
+			case 7: At = FromProgress(Team, End - 2100.f, SpotSide * 450.f); break;
+			case 8: At = FromProgress(Team, End - 2000.f, -SpotSide * 500.f); break;
+			case 6: case 9: At = Side == SpotSide ? BallXY + FVector2D(-TouchlinePitch::AttackSign(Team) * 500.f, -SpotSide * 800.f) : FromProgress(Team, LineU - 100.f, Side * 900.f); break;
+			default: At = FromProgress(Team, Side == SpotSide ? 6400.f : 5300.f, Side * 700.f); break;
+			}
 		}
-	}
-
-	const TSet<int32> OffsideSet = ComputeOffsidePlayerIds(Carrier->Team, Carrier, AllPlayers, Ball);
-	struct FPassOption { AFootballerCharacter* Target; float AdvanceSim; float Space; float DistSim; float Score; };
-	TArray<FPassOption> Options;
-
-	for (AFootballerCharacter* Q : AllPlayers)
-	{
-		if (!IsValid(Q) || Q->bSentOff || Q->Team != Carrier->Team || Q == Carrier || Q->Attributes.Role == EPlayerRole::GK || OffsideSet.Contains(Q->PlayerId)) continue;
-		const float DistSim = FVector::Dist2D(Carrier->GetActorLocation(), Q->GetActorLocation()) / TouchlinePitch::SimToCm;
-		if (DistSim >= 410.f) continue;
-
-		const float AdvSim = Sign * (Q->GetActorLocation().X - Carrier->GetActorLocation().X) / TouchlinePitch::SimToCm;
-		const float Sp = PassSpaceScore(Carrier, ToXY(Q->GetActorLocation()), AllPlayers) - LaneInterceptionRisk(Carrier, ToXY(Q->GetActorLocation()), AllPlayers);
-		const float RangeFit = -FMath::Abs(DistSim - 175.f) * 0.38f - FMath::Max(0.f, DistSim - 295.f) * 0.65f;
-		const float SwitchBonus = FMath::Abs(Q->GetActorLocation().Y - Carrier->GetActorLocation().Y) > 1700.f && Sp > 30.f ? 45.f : 0.f;
-		Options.Add({ Q, AdvSim, Sp, DistSim, FMath::Clamp(AdvSim, -60.f, 210.f) * 0.72f + Sp * 0.9f + RangeFit + SwitchBonus });
-	}
-	Options.Sort([](const FPassOption& A, const FPassOption& B) { return A.Score > B.Score; });
-
-	const FPassOption* BestOpt = Options.Num() > 0 ? &Options[0] : nullptr;
-	const FPassOption* RunOpt = nullptr;
-	for (const FPassOption& Opt : Options)
-	{
-		if ((Opt.Target->TacticalIntent == ETacticalIntent::LineBreakingRun || Opt.Target->TacticalIntent == ETacticalIntent::Overlap) && Opt.Space > 12.f && Opt.AdvanceSim > 30.f)
+		else if (Kind == ESetPieceKind::GoalKick)
 		{
-			RunOpt = &Opt;
-			break;
+			if (P->Attributes.Role == EPlayerRole::CB) At = FromProgress(Team, 900.f, Side * 1500.f);
+			else if (N <= 5) At = FromProgress(Team, 2100.f, Side * 2700.f);
+			else At = FromProgress(Team, N <= 9 ? 4000.f + (N % 2) * 500.f : 6000.f, P->Attributes.HomePositionCm.Y);
 		}
+		Places.Add(P->PlayerId, At);
+		Attackers.Add({ P, At });
 	}
-	const bool bWindowOpen = BestOpt && BestOpt->Space > 8.f && BestOpt->AdvanceSim > 25.f;
-	const bool bWideInFinalThird = FMath::Abs(Carrier->GetActorLocation().Y) > 1700.f && DistToGoal < 3400.f;
-	const bool bOwnThird = DistToGoal > 7600.f;
-
-	AFootballerCharacter* DummySwitch = nullptr;
-	if (DistToGoal < 3350.f && FMath::Abs(Carrier->GetActorLocation().Y) < 2050.f && Carrier->PossessionTime > 0.32f)
+	if (Kind == ESetPieceKind::ThrowIn)
 	{
-		const bool bAngled = FMath::Abs(Carrier->GetActorLocation().Y) > 700.f && DistToGoal > 1150.f;
-		const bool bUseFinesse = bAngled && DiffScale >= 1.f && DeterministicNoise(MatchElapsedSeconds * 1.9f, Carrier->PlayerId) < 0.72f;
-		const float AimY = bUseFinesse ? FMath::Sign(-Carrier->GetActorLocation().Y) * 0.82f : (DeterministicNoise(MatchElapsedSeconds, Carrier->PlayerId) - 0.5f) * 1.4f;
-		Carrier->TryExecuteKick(EKickKind::Shoot, FVector2D(Sign, FMath::Clamp(AimY, -0.92f, 0.92f)), (bUseFinesse ? 0.62f : 0.66f) + DiffScale * 0.1f, bUseFinesse, Ball, AllPlayers, this, InOutStats, DummySwitch);
-	}
-	else if (bWideInFinalThird && Carrier->PossessionTime > 0.55f)
-	{
-		Carrier->TryExecuteKick(EKickKind::Lob, FVector2D(AttackGoalX - Carrier->GetActorLocation().X, -Carrier->GetActorLocation().Y).GetSafeNormal(), 0.55f, false, Ball, AllPlayers, this, InOutStats, DummySwitch);
-	}
-	else if (bOwnThird && bUnderPressure && !bWindowOpen && Carrier->PossessionTime > 0.3f)
-	{
-		Carrier->TryExecuteKick(EKickKind::Lob, FVector2D(Sign, 0.f), 0.65f, false, Ball, AllPlayers, this, InOutStats, DummySwitch);
-	}
-	else if (bUnderPressure && !bWindowOpen && Carrier->SkillCooldown <= 0.f && DiffScale >= 1.f && DeterministicNoise(MatchElapsedSeconds * 1.3f, Carrier->PlayerId) < 0.28f)
-	{
-		Carrier->TryBodyFeint(FVector2D(Sign, Carrier->GetActorLocation().Y < 0.f ? 0.7f : -0.7f), Ball);
-	}
-	else if ((bUnderPressure && Carrier->PossessionTime > 0.32f) || (bWindowOpen && Carrier->PossessionTime > 1.2f))
-	{
-		const FPassOption* Pick = RunOpt ? RunOpt : BestOpt;
-		if (Pick && IsValid(Pick->Target))
+		// Three ways out for the thrower: down the line, inside and back.
+		const float In = -SpotSide;
+		const FVector2D Offers[3] = { FVector2D(TouchlinePitch::AttackSign(Team) * 1050.f, In * 450.f), FVector2D(TouchlinePitch::AttackSign(Team) * 150.f, In * 1050.f), FVector2D(-TouchlinePitch::AttackSign(Team) * 950.f, In * 650.f) };
+		TSet<int32> Used;
+		for (const FVector2D& Offer : Offers)
 		{
-			const FVector Delta = Pick->Target->GetActorLocation() - Carrier->GetActorLocation();
-			const FVector2D Dir = ToXY(Delta).GetSafeNormal();
-			const float Power = FMath::Clamp(Pick->DistSim / 340.f, 0.22f, 0.82f);
-			Carrier->TryExecuteKick(Pick == RunOpt ? EKickKind::Through : EKickKind::Pass, Dir, Power, false, Ball, AllPlayers, this, InOutStats, DummySwitch);
+			const AFootballerCharacter* Nearest = nullptr;
+			float Best = FLT_MAX;
+			for (const TPair<const AFootballerCharacter*, FVector2D>& A : Attackers)
+			{
+				const float Gap = FVector2D::Distance(ToXY(A.Key->GetActorLocation()), BallXY + Offer);
+				if (!Used.Contains(A.Key->PlayerId) && Gap < Best) { Best = Gap; Nearest = A.Key; }
+			}
+			if (!Nearest) continue;
+			Used.Add(Nearest->PlayerId);
+			Places.Add(Nearest->PlayerId, BallXY + Offer);
 		}
 	}
-}
 
-void UTeamTacticalCoordinator::EvaluateKeeperDive(
-	AFootballerCharacter* Keeper,
-	const AFootballBall* Ball,
-	ECpuDifficulty Difficulty,
-	float MatchElapsedSeconds) const
-{
-	if (!IsValid(Keeper) || !IsValid(Ball) || !Ball->bIsActiveShot || Ball->OwnerPlayer != nullptr || Keeper->DiveTimer > 0.f)
+	// The side without the ball: shape first, then a man each near goal, a wall if there may be a shot.
+	const float BallU = Progress(Other, Spot.X);
+	const float Line = Kind == ESetPieceKind::GoalKick ? 4300.f : DefensiveLine(BallU);
+	const FVector2D Goal(TouchlinePitch::OwnGoalX(Other), 0.f);
+	TArray<const AFootballerCharacter*> Free;
+	for (const AFootballerCharacter* P : AllPlayers)
 	{
-		return;
+		if (!IsOutfield(P) || P->Team == Team) continue;
+		FVector2D At = DefendPlace(P, BallXY, Line);
+		const int32 N = P->Attributes.SquadNumber;
+		if (Kind == ESetPieceKind::Penalty) At = FromProgress(Other, N >= 10 ? 4500.f : 1900.f + (N % 2) * 250.f, (N - 5.5f) * 480.f);
+		else if (bIntoBox && N == 11) At = FromProgress(Other, 4300.f, 0.f);
+		else Free.Add(P);
+		Places.Add(P->PlayerId, At);
+	}
+	auto TakeNearest = [&Free](const FVector2D& To) -> const AFootballerCharacter*
+	{
+		int32 Nearest = INDEX_NONE;
+		for (int32 i = 0; i < Free.Num(); ++i)
+		{
+			if (Nearest == INDEX_NONE || FVector2D::Distance(ToXY(Free[i]->GetActorLocation()), To) < FVector2D::Distance(ToXY(Free[Nearest]->GetActorLocation()), To)) Nearest = i;
+		}
+		if (Nearest == INDEX_NONE) return nullptr;
+		const AFootballerCharacter* P = Free[Nearest];
+		Free.RemoveAt(Nearest);
+		return P;
+	};
+	if (bShot)
+	{
+		const FVector2D NearPost(Goal.X, SpotSide * TouchlinePitch::GoalHalfWidthCm * 0.6f);
+		const FVector2D Way = (NearPost - BallXY).GetSafeNormal();
+		const FVector2D Along(-Way.Y, Way.X);
+		const int32 Men = FMath::Abs(Spot.Y) < 1300.f ? 4 : 2;
+		for (int32 i = 0; i < Men; ++i)
+		{
+			const FVector2D At = BallXY + Way * 930.f + Along * ((i - (Men - 1) * 0.5f) * 98.f);
+			if (const AFootballerCharacter* P = TakeNearest(At)) Places.Add(P->PlayerId, At);
+		}
+	}
+	if (bIntoBox)
+	{
+		for (const TPair<const AFootballerCharacter*, FVector2D>& A : Attackers)
+		{
+			if (Progress(Other, A.Value.X) > 2600.f) continue;
+			const FVector2D At = A.Value + (Goal - A.Value).GetSafeNormal() * 130.f;
+			if (const AFootballerCharacter* P = TakeNearest(At)) Places.Add(P->PlayerId, At);
+		}
 	}
 
-	const float OwnGoalX = TouchlinePitch::OwnGoalX(Keeper->Team);
-	const FVector BallLoc = Ball->GetActorLocation();
-	const FVector BallVel = Ball->GetBallVelocity();
-
-	if (Keeper->Team == ETouchlineTeam::Sky ? BallVel.X <= 0.f : BallVel.X >= 0.f) return;
-
-	const float TimeToLine = (OwnGoalX - BallLoc.X) / BallVel.X;
-	if (TimeToLine <= 0.f || TimeToLine > 0.455f) return;
-
-	const float ForecastY = BallLoc.Y + BallVel.Y * TimeToLine;
-	const float ForecastZ = FMath::Max(0.f, BallLoc.Z + BallVel.Z * TimeToLine - 0.5f * 980.f * TimeToLine * TimeToLine);
-
-	if (ForecastZ > TouchlinePitch::CrossbarHeightCm + 40.f ||
-		FMath::Abs(ForecastY) > TouchlinePitch::GoalHalfWidthCm + 120.f ||
-		FMath::Abs(ForecastY - Keeper->GetActorLocation().Y) < 100.f)
+	const float Distance = Kind == ESetPieceKind::ThrowIn ? 250.f : 935.f;
+	for (const AFootballerCharacter* P : AllPlayers)
 	{
-		return;
+		if (!IsValid(P) || P->bSentOff || P == Taker) continue;
+		if (P->Attributes.Role == EPlayerRole::GK)
+		{
+			const FVector2D Own(TouchlinePitch::OwnGoalX(P->Team), 0.f);
+			const float Out = P->Team == Team ? 1400.f : Kind == ESetPieceKind::Penalty ? 25.f : bIntoBox ? 130.f : 350.f;
+			Places.Add(P->PlayerId, FVector2D(Own.X + TouchlinePitch::AttackSign(P->Team) * Out, bShot ? -SpotSide * 90.f : 0.f));
+		}
+		FVector2D At = Places[P->PlayerId];
+		const FVector2D Away = At - BallXY;
+		if (P->Team != Team && Kind != ESetPieceKind::Penalty && Away.Size() < Distance)
+		{
+			At = BallXY + (Away.Size() < 1.f ? Goal - BallXY : Away).GetSafeNormal() * Distance;
+		}
+		if (Kind == ESetPieceKind::GoalKick && P->Team != Team) At.X = FromProgress(Team, FMath::Max(1900.f, Progress(Team, At.X)), 0.f).X;
+		OutPlaces.Add(P->PlayerId, FVector(FMath::Clamp(At.X, -TouchlinePitch::HalfLengthCm + 20.f, TouchlinePitch::HalfLengthCm - 20.f),
+			FMath::Clamp(At.Y, -TouchlinePitch::HalfWidthCm + 60.f, TouchlinePitch::HalfWidthCm - 60.f), 0.f));
 	}
-
-	const float DiffScale = TouchlinePitch::DifficultyScale(Difficulty);
-	Keeper->DiveTargetYCm = FMath::Clamp(
-		ForecastY + (DeterministicNoise(MatchElapsedSeconds, Keeper->PlayerId) - 0.5f) * (1.3f - DiffScale) * 240.f,
-		-TouchlinePitch::GoalHalfWidthCm - 60.f,
-		TouchlinePitch::GoalHalfWidthCm + 60.f);
-	Keeper->DiveTimer = 0.7f;
-	Keeper->DiveDelay = 0.18f / DiffScale;
-	Keeper->TriggerMotion(EFootballerMotion::KeeperDive, 0.8f);
 }

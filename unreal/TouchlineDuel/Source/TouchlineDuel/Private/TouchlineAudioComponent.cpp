@@ -1,45 +1,43 @@
 #include "TouchlineAudioComponent.h"
-#include "TouchlineGameMode.h"
-#include "FootballBall.h"
+
 #include "AudioDevice.h"
+#include "BroadcastCameraActor.h"
 #include "Components/AudioComponent.h"
 #include "Engine/World.h"
+#include "FootballBall.h"
+#include "FootballerCharacter.h"
+#include "HAL/IConsoleManager.h"
 #include "Kismet/GameplayStatics.h"
-#include "Sound/SoundWaveProcedural.h"
+#include "Sound/SoundAttenuation.h"
+#include "Sound/SoundConcurrency.h"
+#include "TouchlineGameMode.h"
+#include "TouchlineProbe.h"
 
-namespace TouchlineAudioDsp
+namespace
 {
-	constexpr int32 SampleRate = 32000;
-	constexpr float InvSampleRate = 1.f / static_cast<float>(SampleRate);
-	constexpr int32 MaxVoices = 16;
+	TAutoConsoleVariable<float> CVarCrowd(TEXT("td.Audio.Crowd"), 1.5f, TEXT("Loudness of the crowd."));
+	TAutoConsoleVariable<float> CVarPitch(TEXT("td.Audio.Pitch"), 1.6f, TEXT("Loudness of the ball and the players."));
 
-	inline int32 Samples(float Seconds)
-	{
-		return FMath::RoundToInt(Seconds * SampleRate);
-	}
+	constexpr float LongAgo = 100.f;
 
-	inline int16 ToPcm(float X)
+	/** 0 at Low, 1 at High. */
+	float Rise(float Value, float Low, float High)
 	{
-		const float C = FMath::Clamp(X, -1.f, 1.f);
-		const float Soft = C * (1.5f - 0.5f * C * C); // gentle soft clip
-		return static_cast<int16>(Soft * 32000.f);
-	}
-
-	/** Linear attack/release envelope. */
-	inline float Envelope(float T, float Duration, float Attack, float Release)
-	{
-		return FMath::Clamp(FMath::Min(T / Attack, (Duration - T) / Release), 0.f, 1.f);
-	}
-
-	inline float SvfCoefficient(float CutoffHz)
-	{
-		return 2.f * FMath::Sin(UE_PI * CutoffHz * InvSampleRate);
+		return FMath::Clamp((Value - Low) / (High - Low), 0.f, 1.f);
 	}
 }
 
 UTouchlineAudioComponent::UTouchlineAudioComponent()
 {
 	PrimaryComponentTick.bCanEverTick = true;
+	PrimaryComponentTick.bTickEvenWhenPaused = true;
+}
+
+USoundBase* UTouchlineAudioComponent::Load(const FString& Name)
+{
+	USoundBase* Sound = LoadObject<USoundBase>(nullptr, *FString::Printf(TEXT("/Game/Touchline/Sounds/%s.%s"), *Name, *Name));
+	if (Sound) Kept.Add(Sound);
+	return Sound;
 }
 
 void UTouchlineAudioComponent::BeginPlay()
@@ -47,431 +45,318 @@ void UTouchlineAudioComponent::BeginPlay()
 	Super::BeginPlay();
 
 	Match = Cast<ATouchlineGameMode>(GetOwner());
-	if (!Match)
+	if (!Match || !GetWorld()->GetAudioDeviceRaw())
 	{
 		SetComponentTickEnabled(false);
 		return;
 	}
 
-	BuildSoundBank();
-	Voices.Reserve(TouchlineAudioDsp::MaxVoices);
+	static const TPair<const TCHAR*, int32> Pitch[] = {
+		{ TEXT("Touch"), 3 }, { TEXT("Kick"), 3 }, { TEXT("KickHard"), 3 }, { TEXT("Header"), 2 }, { TEXT("Glove"), 2 }, { TEXT("Body"), 2 },
+		{ TEXT("Tackle"), 2 }, { TEXT("Slide"), 2 }, { TEXT("Bounce"), 3 }, { TEXT("Post"), 1 }, { TEXT("Net"), 2 }, { TEXT("Board"), 1 }
+	};
+	for (int32 I = 0; I < UE_ARRAY_COUNT(Pitch); ++I)
+	{
+		for (int32 Variation = 0; Variation < Pitch[I].Value; ++Variation)
+		{
+			if (USoundBase* Sound = Load(FString::Printf(TEXT("S_%s%d"), Pitch[I].Key, Variation))) PitchSounds[I].Add(Sound);
+		}
+		PitchSince[I] = LongAgo;
+	}
+	static const TCHAR* const Crowd[] = { TEXT("S_Goal"), TEXT("S_Ooh"), TEXT("S_Groan"), TEXT("S_Boo"), TEXT("S_Applause"),
+		TEXT("S_WhistleShort"), TEXT("S_WhistleLong"), TEXT("S_WhistleEnd") };
+	for (int32 I = 0; I < UE_ARRAY_COUNT(Crowd); ++I)
+	{
+		CrowdSounds[I] = Load(Crowd[I]);
+		CrowdSince[I] = LongAgo;
+	}
+	for (int32 I = 0; I < 5; ++I)
+	{
+		if (USoundBase* Call = Load(FString::Printf(TEXT("S_Call%d"), I))) Calls.Add(Call);
+	}
+	for (const TCHAR* Name : { TEXT("S_Murmur"), TEXT("S_Buzz"), TEXT("S_SongCoral"), TEXT("S_SongSky") })
+	{
+		UAudioComponent* Loop = UGameplayStatics::CreateSound2D(this, Load(Name), 0.f, 1.f, 0.f, nullptr, false, false);
+		if (Loop) Loop->bIsUISound = true; // the crowd stays while the match is paused
+		Loops.Add(Loop);
+	}
+	for (const ELoop Bed : { ELoop::Murmur, ELoop::Buzz })
+	{
+		if (UAudioComponent* Loop = Loops[static_cast<int32>(Bed)]) Loop->Play();
+	}
 
-	CreateStream(CrowdWave, CrowdPlayer);
-	CreateStream(EffectsWave, EffectsPlayer);
+	Placed = NewObject<USoundAttenuation>(this);
+	Placed->Attenuation.bAttenuate = false; // how loud is decided here, by the blow
+	Placed->Attenuation.bSpatialize = true;
+	FewAtOnce = NewObject<USoundConcurrency>(this);
+	FewAtOnce->Concurrency.MaxCount = 10;
+	FewAtOnce->Concurrency.ResolutionRule = EMaxConcurrentResolutionRule::StopQuietest;
+	FewAtOnce->Concurrency.VoiceStealReleaseTime = 0.05f;
 
-	// Prefill before Play() so neither source starts in underflow.
-	FillCrowd(0.35f);
-	FillEffects(0.08f);
-	if (CrowdPlayer) CrowdPlayer->Play();
-	if (EffectsPlayer) EffectsPlayer->Play();
-
+	ApplyVolume();
 	Match->OnMatchEvent.AddUniqueDynamic(this, &UTouchlineAudioComponent::HandleMatchEvent);
 }
 
-void UTouchlineAudioComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+void UTouchlineAudioComponent::SetVolume(int32 NewVolume)
 {
-	if (Match)
-	{
-		Match->OnMatchEvent.RemoveDynamic(this, &UTouchlineAudioComponent::HandleMatchEvent);
-	}
-	if (CrowdPlayer) CrowdPlayer->Stop();
-	if (EffectsPlayer) EffectsPlayer->Stop();
-	if (CrowdWave) CrowdWave->ResetAudio();
-	if (EffectsWave) EffectsWave->ResetAudio();
-
-	Super::EndPlay(EndPlayReason);
+	Volume = FMath::Clamp(NewVolume, 0, 10);
+	ApplyVolume();
+	if (!UTouchlineProbeSubsystem::IsProbeRun()) SaveConfig();
 }
 
-void UTouchlineAudioComponent::CreateStream(TObjectPtr<USoundWaveProcedural>& OutWave, TObjectPtr<UAudioComponent>& OutPlayer)
+void UTouchlineAudioComponent::SetCrowdVolume(int32 NewVolume)
 {
-	USoundWaveProcedural* Wave = NewObject<USoundWaveProcedural>(this);
-	Wave->SetSampleRate(TouchlineAudioDsp::SampleRate);
-	Wave->NumChannels = 1;
-	Wave->Duration = INDEFINITELY_LOOPING_DURATION;
-	Wave->SoundGroup = SOUNDGROUP_Default;
-	// Not bLooping: the stream is endless because we keep queueing PCM.
-	Wave->bLooping = false;
-	Wave->VirtualizationMode = EVirtualizationMode::PlayWhenSilent;
-	OutWave = Wave;
+	CrowdVolume = FMath::Clamp(NewVolume, 0, 10);
+	if (!UTouchlineProbeSubsystem::IsProbeRun()) SaveConfig();
+}
 
-	// Returns null when there is no audio device (dedicated server, -nosound).
-	OutPlayer = UGameplayStatics::CreateSound2D(this, Wave, 1.f, 1.f, 0.f, nullptr, false, false);
+float UTouchlineAudioComponent::CrowdGain() const
+{
+	return FMath::Square(CrowdVolume / 10.f) * CVarCrowd.GetValueOnGameThread();
+}
+
+void UTouchlineAudioComponent::ApplyVolume() const
+{
+	// The ear hears loudness roughly as the square root.
+	if (FAudioDeviceHandle Device = GetWorld()->GetAudioDevice()) Device->SetTransientPrimaryVolume(FMath::Square(Volume / 10.f));
 }
 
 void UTouchlineAudioComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
-	WatchBall();
+	for (float& Since : PitchSince) Since += DeltaTime;
+	for (float& Since : CrowdSince) Since += DeltaTime;
+	for (int32 I = Cues.Num() - 1; I >= 0; --I)
+	{
+		Cues[I].Wait -= DeltaTime;
+		if (Cues[I].Wait > 0.f) continue;
+		const FCue Cue = Cues[I];
+		Cues.RemoveAt(I);
+		Say(Cue.Sound, Cue.Gain);
+	}
 
-	// Crowd excitement follows surges and how close the ball is to a goal.
-	if (SurgeHold > 0.f)
+	const ABroadcastCameraActor* Camera = Match->GetBroadcastCamera();
+	if (Match->GetBall() && Camera && !GetWorld()->IsPaused() && !Camera->Director.IsReplay())
 	{
-		SurgeHold -= DeltaTime;
+		ListenToBall();
+		ListenToSlides();
 	}
-	else
-	{
-		SurgeLevel *= FMath::Exp(-DeltaTime * 0.8f);
-	}
+	MixCrowd(DeltaTime);
+}
 
-	// Lead covers at least a couple of slow frames. Underflow is silent, not fatal.
-	if (CrowdPlayer)
+// ---------------------------------------------------------------------------------------------
+// On the pitch
+// ---------------------------------------------------------------------------------------------
+
+void UTouchlineAudioComponent::Play(EPitchSound Sound, float Gain, const FVector& Place)
+{
+	const int32 Index = static_cast<int32>(Sound);
+	const float Rest = Sound == EPitchSound::Net ? 0.5f : Sound == EPitchSound::Body || Sound == EPitchSound::Board ? 0.2f : 0.07f;
+	if (PitchSounds[Index].IsEmpty() || PitchSince[Index] < Rest) return;
+	PitchSince[Index] = 0.f;
+
+	// A long lens squeezes the pitch into a few degrees, so left and right are drawn further apart.
+	const FTransform View = Match->GetBroadcastCamera()->GetActorTransform();
+	FVector Seen = View.InverseTransformPositionNoScale(Place);
+	Seen.Y *= 2.0;
+	const float Near = FMath::Clamp(5000.f / static_cast<float>(FMath::Max(1.0, Seen.Size())), 0.6f, 1.f);
+	USoundBase* Wave = PitchSounds[Index][Dice.RandHelper(PitchSounds[Index].Num())];
+	UGameplayStatics::PlaySoundAtLocation(this, Wave, View.TransformPositionNoScale(Seen), Gain * Near * Presence * CVarPitch.GetValueOnGameThread(),
+		Dice.FRandRange(0.94f, 1.06f), 0.f, Placed, FewAtOnce);
+}
+
+void UTouchlineAudioComponent::ListenToBall()
+{
+	const AFootballBall* Ball = Match->GetBall();
+	const BallPhysics::Contact& Hit = Ball->GetLastContact();
+	if (Hit.Events == BallPhysics::None) return;
+	const FVector Place = BallToWorld(Hit.Point);
+	const float Speed = static_cast<float>(Hit.Speed);
+
+	if ((Hit.Events & BallPhysics::Played) && Speed > 0.7f)
 	{
-		FillCrowd(FMath::Clamp(DeltaTime * 4.f, 0.35f, 0.5f));
+		const AFootballerCharacter* By = Ball->LastTouchPlayer;
+		switch (By ? By->BallAction.Motion : EFootballerMotion::Kick)
+		{
+		case EFootballerMotion::Header:
+			Play(EPitchSound::Header, 0.35f + 0.55f * Rise(Speed, 3.f, 20.f), Place);
+			break;
+		case EFootballerMotion::Block:
+		case EFootballerMotion::KeeperDive:
+			Play(EPitchSound::Glove, 0.35f + 0.65f * Rise(Speed, 3.f, 25.f), Place);
+			break;
+		case EFootballerMotion::StandTackle:
+		case EFootballerMotion::SlideTackle:
+			Play(EPitchSound::Tackle, 0.75f, Place);
+			break;
+		case EFootballerMotion::ThrowIn:
+		case EFootballerMotion::ThrowRelease:
+			break;
+		default:
+			if (Speed > 19.f) Play(EPitchSound::KickHard, 0.75f + 0.25f * Rise(Speed, 19.f, 30.f), Place);
+			else if (Speed > 7.f) Play(EPitchSound::Kick, 0.4f + 0.45f * Rise(Speed, 7.f, 19.f), Place);
+			else Play(EPitchSound::Touch, 0.14f + 0.26f * Rise(Speed, 0.7f, 7.f), Place);
+			break;
+		}
 	}
-	if (EffectsPlayer)
+	if ((Hit.Events & BallPhysics::HitTurf) && Speed > 1.5f) Play(EPitchSound::Bounce, 0.12f + 0.7f * Rise(Speed, 1.5f, 14.f), Place);
+	if ((Hit.Events & BallPhysics::HitBody) && Speed > 2.f) Play(EPitchSound::Body, 0.3f + 0.6f * Rise(Speed, 2.f, 20.f), Place);
+	if ((Hit.Events & BallPhysics::HitNet) && Speed > 2.f) Play(EPitchSound::Net, 0.35f + 0.65f * Rise(Speed, 2.f, 20.f), Place);
+	if ((Hit.Events & BallPhysics::HitBoard) && Speed > 2.f) Play(EPitchSound::Board, 0.3f + 0.6f * Rise(Speed, 2.f, 18.f), Place);
+	if ((Hit.Events & BallPhysics::HitFrame) && Speed > 1.5f)
 	{
-		FillEffects(FMath::Clamp(DeltaTime * 2.5f, 0.08f, 0.2f));
+		Play(EPitchSound::Post, 0.35f + 0.65f * Rise(Speed, 1.5f, 18.f), Place);
+		if (Match->Phase == EMatchPhase::Playing && Speed > 6.f) Say(ECrowdSound::Ooh, 0.9f);
 	}
 }
 
-void UTouchlineAudioComponent::WatchBall()
+void UTouchlineAudioComponent::ListenToSlides()
 {
-	const AFootballBall* Ball = Match ? Match->GetBall() : nullptr;
-	if (!Ball)
+	for (const AFootballerCharacter* Player : Match->GetPlayers())
 	{
+		if (!Player->bSlideLunge) Sliding.Remove(Player->PlayerId);
+		else if (!Sliding.Contains(Player->PlayerId))
+		{
+			Sliding.Add(Player->PlayerId);
+			Play(EPitchSound::Slide, 0.5f, Player->GetActorLocation());
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// In the stands
+// ---------------------------------------------------------------------------------------------
+
+void UTouchlineAudioComponent::Say(ECrowdSound Sound, float Gain, float Wait)
+{
+	if (Wait > 0.f)
+	{
+		Cues.Add({ Sound, Gain, Wait });
 		return;
 	}
-
-	const FVector Location = Ball->GetActorLocation();
-	const FVector Velocity = Ball->GetBallVelocity();
-	const bool bHasOwner = Ball->OwnerPlayer != nullptr;
-	const double Now = GetWorld()->GetTimeSeconds();
-	const bool bPlaying = Match->Phase == EMatchPhase::Playing;
-
-	PressureLevel = bPlaying
-		? FMath::Clamp((static_cast<float>(FMath::Abs(Location.X)) / TouchlinePitch::HalfLengthCm - 0.55f) / 0.45f, 0.f, 1.f)
-		: 0.f;
-
-	// CPU and buffered kicks emit no "Kick" event, so detect the release itself.
-	if (bPlaying && bHadOwner && !bHasOwner && Velocity.Size() > 600.0 && Now - LastImpactTime > 0.15)
-	{
-		LastImpactTime = Now;
-		PlaySfx(ESfx::Kick, Ball->bIsActiveShot ? 1.f : 0.65f);
-		if (Ball->bIsActiveShot)
-		{
-			Surge(0.45f, 0.5f);
-		}
-	}
-
-	// Woodwork: sharp velocity change next to a post or the crossbar.
-	if (bPlaying && !bHasOwner && !bHadOwner && Now - LastPostTime > 0.4 && (Velocity - PrevBallVelocity).Size() > 700.0)
-	{
-		auto NearFrame = [](const FVector& P, float Height)
-		{
-			const float DX = FMath::Abs(static_cast<float>(FMath::Abs(P.X)) - TouchlinePitch::HalfLengthCm);
-			const float AbsY = static_cast<float>(FMath::Abs(P.Y));
-			const bool bPost = FMath::Abs(AbsY - TouchlinePitch::GoalHalfWidthCm) < 45.f && Height < TouchlinePitch::CrossbarHeightCm + 30.f;
-			const bool bBar = AbsY < TouchlinePitch::GoalHalfWidthCm + 30.f && FMath::Abs(Height - TouchlinePitch::CrossbarHeightCm) < 45.f;
-			return DX < 80.f && (bPost || bBar);
-		};
-
-		const float Height = Ball->GetBallHeightAboveTurf();
-		const float PrevHeight = Height + static_cast<float>(PrevBallLocation.Z - Location.Z);
-		if (NearFrame(Location, Height) || NearFrame(PrevBallLocation, PrevHeight))
-		{
-			LastPostTime = Now;
-			PlaySfx(ESfx::Post);
-			Surge(0.6f, 0.6f);
-		}
-	}
-
-	bHadOwner = bHasOwner;
-	PrevBallLocation = Location;
-	PrevBallVelocity = Velocity;
+	const int32 Index = static_cast<int32>(Sound);
+	const bool bWhistle = Sound >= ECrowdSound::WhistleShort;
+	if (!CrowdSounds[Index] || CrowdSince[Index] < (bWhistle ? 0.5f : 3.f)) return;
+	CrowdSince[Index] = 0.f;
+	const float Loudness = bWhistle ? 0.35f * CVarPitch.GetValueOnGameThread() : CrowdGain();
+	UGameplayStatics::PlaySound2D(this, CrowdSounds[Index], Gain * Loudness * Presence, bWhistle ? 1.f : Dice.FRandRange(0.96f, 1.04f));
 }
 
 void UTouchlineAudioComponent::HandleMatchEvent(FName EventName, FString DetailText)
 {
-	const double Now = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0;
-
-	if (EventName == FName(TEXT("Kick")))
+	if (EventName == TEXT("Kick"))
 	{
 		const bool bShot = DetailText == TEXT("Shot");
-		LastImpactTime = Now;
-		PlaySfx(ESfx::Kick, bShot ? 1.f : 0.65f);
-		if (bShot)
-		{
-			Surge(0.45f, 0.5f);
-		}
+		ShotInAir = bShot ? 3.f : 0.f;
+		if (bShot) Excitement = FMath::Max(Excitement, 0.8f);
 	}
-	else if (EventName == FName(TEXT("Touch")))
+	else if (EventName == TEXT("Save"))
 	{
-		PlaySfx(ESfx::Touch, 0.5f);
-	}
-	else if (EventName == FName(TEXT("Tackle")))
-	{
-		LastImpactTime = Now;
-		PlaySfx(ESfx::Tackle, 0.8f);
-		Surge(0.15f, 0.2f);
-	}
-	else if (EventName == FName(TEXT("Save")))
-	{
-		LastImpactTime = Now;
 		const bool bKeeper = DetailText.Contains(TEXT("SAVE"));
-		PlaySfx(ESfx::Save, bKeeper ? 1.f : 0.7f);
-		Surge(bKeeper ? 0.65f : 0.35f, 0.8f);
+		Say(ECrowdSound::Ooh, bKeeper ? 0.8f : 0.45f, 0.08f);
+		if (bKeeper) Say(ECrowdSound::Applause, 0.55f, 0.9f);
+		ShotInAir = 0.f;
 	}
-	else if (EventName == FName(TEXT("Goal")))
+	else if (EventName == TEXT("Tackle"))
 	{
-		PlaySfx(ESfx::Net, 0.9f);
-		PlaySfx(ESfx::WhistleLong, 0.7f, 0.25f);
-		Surge(1.f, 3.5f);
+		Excitement = FMath::Max(Excitement, 0.35f);
 	}
-	else if (EventName == FName(TEXT("Whistle")))
+	else if (EventName == TEXT("Goal"))
+	{
+		Say(ECrowdSound::Goal, 1.f, 0.05f);
+		Say(ECrowdSound::WhistleShort, 0.6f, 0.9f);
+		Excitement = 1.f;
+		ShotInAir = 0.f;
+	}
+	else if (EventName == TEXT("Restart"))
+	{
+		// Offside, a corner or a goal kick after a shot; a foul has had its whistle already.
+		if (DetailText == TEXT("OFFSIDE")) Say(ECrowdSound::WhistleShort, 0.9f);
+		else if (ShotInAir > 0.f) Say(DetailText == TEXT("CORNER KICK") ? ECrowdSound::Ooh : ECrowdSound::Groan, 0.75f);
+		if (DetailText == TEXT("CORNER KICK")) Say(ECrowdSound::Applause, 0.45f, 0.7f);
+		ShotInAir = 0.f;
+	}
+	else if (EventName == TEXT("Whistle"))
 	{
 		if (DetailText == TEXT("Kickoff"))
 		{
-			PlaySfx(ESfx::WhistleShort, 0.8f);
+			Say(ECrowdSound::WhistleShort, 0.9f);
+			Say(ECrowdSound::Applause, 0.5f, 0.2f);
 		}
 		else if (DetailText == TEXT("FullTime"))
 		{
-			PlaySfx(ESfx::WhistleFullTime, 0.9f);
-			Surge(0.6f, 2.5f);
+			Say(ECrowdSound::WhistleEnd, 1.f);
+			Say(ECrowdSound::Applause, 0.9f, 1.4f);
+			Excitement = 0.7f;
 		}
-		else // foul / card text
+		else
 		{
-			PlaySfx(ESfx::WhistleLong, 0.85f);
-			Surge(0.3f, 0.8f);
-		}
-	}
-	else if (EventName == FName(TEXT("Restart")))
-	{
-		// Fouls already sent "Whistle"; offside only sends "Restart".
-		if (DetailText == TEXT("OFFSIDE"))
-		{
-			PlaySfx(ESfx::WhistleShort, 0.8f);
+			Say(ECrowdSound::WhistleLong, 1.f);
+			Say(ECrowdSound::Boo, DetailText.Contains(TEXT("CARD")) ? 0.8f : 0.5f, 0.35f);
 		}
 	}
 }
 
-void UTouchlineAudioComponent::Surge(float Amount, float HoldSeconds)
+void UTouchlineAudioComponent::LeadSongs(bool bPlaying)
 {
-	SurgeLevel = FMath::Min(1.f, FMath::Max(SurgeLevel, Amount));
-	SurgeHold = FMath::Max(SurgeHold, HoldSeconds);
+	// The same slow wave that sets the stands bouncing (AStadiumBuilder::UpdateCrowdMood).
+	const float Wave = FMath::Sin(GetWorld()->GetTimeSeconds() * 0.13f);
+	if (Singing < 0 && bPlaying && Wave > 0.1f && Excitement < 0.3f && Tension < 0.5f)
+	{
+		Singing = NextToSing;
+		NextToSing = 1 - NextToSing;
+		if (UAudioComponent* Song = Loops[static_cast<int32>(ELoop::SongCoral) + Singing]) Song->FadeIn(2.5f, 1.f);
+	}
+	else if (Singing >= 0 && (Match->Phase == EMatchPhase::Ended || Wave < -0.1f || Excitement > 0.9f)) // a throw-in or a pause does not end a song
+	{
+		if (UAudioComponent* Song = Loops[static_cast<int32>(ELoop::SongCoral) + Singing]) Song->FadeOut(2.f, 0.f);
+		Singing = -1;
+	}
 }
 
-void UTouchlineAudioComponent::PlaySfx(ESfx Sound, float Gain, float DelaySeconds)
+void UTouchlineAudioComponent::CallOut(float DeltaTime, float Heat)
 {
-	if (!EffectsPlayer)
-	{
-		return;
-	}
-	if (Voices.Num() >= TouchlineAudioDsp::MaxVoices)
-	{
-		Voices.RemoveAt(0);
-	}
-	FVoice Voice;
-	Voice.Sound = Sound;
-	Voice.Position = -TouchlineAudioDsp::Samples(DelaySeconds);
-	Voice.Gain = Gain;
-	Voices.Add(Voice);
+	// Single voices and a bit of clapping, now here and now there in the stands: more of them as the ball comes near a goal.
+	NextCall -= DeltaTime * (1.f + 2.f * Heat);
+	if (NextCall > 0.f || Calls.IsEmpty()) return;
+	NextCall = Dice.FRandRange(2.5f, 9.f);
+
+	int32 Index = Dice.RandHelper(Calls.Num());
+	if (Index == LastCall) Index = (Index + 1) % Calls.Num();
+	LastCall = Index;
+	const FTransform View = Match->GetBroadcastCamera()->GetActorTransform();
+	const FVector From = View.TransformPositionNoScale(FVector(2000.f, Dice.FRandRange(-2500.f, 2500.f), 0.f));
+	UGameplayStatics::PlaySoundAtLocation(this, Calls[Index], From, Dice.FRandRange(0.35f, 0.9f) * Presence * CrowdGain(),
+		Dice.FRandRange(0.88f, 1.12f), 0.f, Placed);
 }
 
-float UTouchlineAudioComponent::Noise()
+void UTouchlineAudioComponent::MixCrowd(float DeltaTime)
 {
-	// xorshift32, returns -1..1
-	NoiseState ^= NoiseState << 13;
-	NoiseState ^= NoiseState >> 17;
-	NoiseState ^= NoiseState << 5;
-	return static_cast<float>(NoiseState & 0xFFFFu) / 32767.5f - 1.f;
-}
+	const ABroadcastCameraActor* Camera = Match->GetBroadcastCamera();
+	const AFootballBall* Ball = Match->GetBall();
+	if (!Camera || !Ball) return;
+	const bool bPaused = GetWorld()->IsPaused();
+	const bool bPlaying = !bPaused && Match->Phase == EMatchPhase::Playing;
 
-void UTouchlineAudioComponent::FillCrowd(float LeadSeconds)
-{
-	using namespace TouchlineAudioDsp;
-	if (!CrowdWave)
+	const float Wanted = Camera->Director.IsShowcase() ? 0.45f : bPaused && Match->Phase != EMatchPhase::Ended ? 0.4f : 1.f;
+	Presence = FMath::FInterpTo(Presence, Wanted, DeltaTime, 3.f);
+
+	const FVector At = Ball->GetActorLocation();
+	const float ToGoal = FVector2D(At.X - TouchlinePitch::AttackGoalX(Ball->LastTouchTeam), At.Y).Size();
+	Tension = FMath::FInterpTo(Tension, bPlaying ? Rise(-ToGoal, -3600.f, -1000.f) : 0.f, DeltaTime, 1.5f);
+	Excitement *= FMath::Exp(-0.45f * DeltaTime);
+	ShotInAir -= DeltaTime;
+	LeadSongs(bPlaying);
+
+	const float Heat = FMath::Max(Tension, Excitement);
+	if (!bPaused && Match->Phase != EMatchPhase::Ended) CallOut(DeltaTime, Heat);
+
+	// Quiet while nothing happens. The noise belongs to the play: it swells as an attack builds and drops when it is over.
+	const float Song = 0.7f - 0.35f * Tension;
+	const float Gains[] = { (Singing >= 0 ? 0.12f : 0.2f) + 0.3f * Heat, 0.03f + 0.9f * Heat * Heat, Song, Song };
+	for (int32 I = 0; I < Loops.Num(); ++I)
 	{
-		return;
+		if (Loops[I]) Loops[I]->SetVolumeMultiplier(FMath::Max(0.001f, Gains[I] * Presence * CrowdGain()));
 	}
-
-	const int32 Queued = CrowdWave->GetAvailableAudioByteCount() / static_cast<int32>(sizeof(int16));
-	const int32 Needed = Samples(LeadSeconds) - Queued;
-	if (Needed <= 0)
-	{
-		return;
-	}
-
-	const bool bEnded = Match && Match->Phase == EMatchPhase::Ended;
-	const float Target = FMath::Clamp((bEnded ? 0.12f : 0.2f + 0.25f * PressureLevel) + SurgeLevel, 0.f, 1.f);
-	const float Rise = 1.f / (0.2f * SampleRate);
-	const float Fall = 1.f / (0.8f * SampleRate);
-	const float MurmurF = SvfCoefficient(420.f);
-	const float RoarLowF = SvfCoefficient(650.f);
-	const float RoarHighF = SvfCoefficient(1500.f);
-
-	Scratch.SetNumUninitialized(Needed);
-	for (int32 i = 0; i < Needed; ++i)
-	{
-		CrowdLevel += (Target - CrowdLevel) * (Target > CrowdLevel ? Rise : Fall);
-
-		// Two slow, unrelated swells keep the bed from sounding like static.
-		WobblePhaseA = FMath::Fmod(WobblePhaseA + UE_TWO_PI * 0.23f * InvSampleRate, UE_TWO_PI);
-		WobblePhaseB = FMath::Fmod(WobblePhaseB + UE_TWO_PI * 0.61f * InvSampleRate, UE_TWO_PI);
-		const float Wobble = 1.f + 0.18f * FMath::Sin(WobblePhaseA) + 0.10f * FMath::Sin(WobblePhaseB);
-
-		const float In = Noise();
-		auto BandPass = [In](FFilter& S, float F, float Damping)
-		{
-			S.Low += F * S.Band;
-			const float High = In - S.Low - Damping * S.Band;
-			S.Band += F * High;
-			return S.Band;
-		};
-
-		const float Murmur = BandPass(MurmurFilter, MurmurF, 1.2f);
-		const float RoarLow = BandPass(RoarLowFilter, RoarLowF, 0.6f);
-		const float RoarHigh = BandPass(RoarHighFilter, RoarHighF, 0.8f);
-
-		const float Mix = Murmur * (0.10f + 0.10f * CrowdLevel)
-			+ (RoarLow * 0.22f + RoarHigh * 0.12f) * CrowdLevel * CrowdLevel;
-		Scratch[i] = ToPcm(Mix * Wobble * CrowdVolume * 3.2f); // makeup gain: filtered noise is quiet
-	}
-
-	CrowdWave->QueueAudio(reinterpret_cast<const uint8*>(Scratch.GetData()), Needed * static_cast<int32>(sizeof(int16)));
-}
-
-void UTouchlineAudioComponent::FillEffects(float LeadSeconds)
-{
-	using namespace TouchlineAudioDsp;
-	if (!EffectsWave)
-	{
-		return;
-	}
-
-	const int32 Queued = EffectsWave->GetAvailableAudioByteCount() / static_cast<int32>(sizeof(int16));
-	const int32 Needed = Samples(LeadSeconds) - Queued;
-	if (Needed <= 0)
-	{
-		return;
-	}
-
-	Scratch.SetNumUninitialized(Needed);
-	for (int32 i = 0; i < Needed; ++i)
-	{
-		float Mix = 0.f;
-		for (FVoice& Voice : Voices)
-		{
-			const TArray<float>& Data = Bank[static_cast<int32>(Voice.Sound)];
-			if (Data.IsValidIndex(Voice.Position))
-			{
-				Mix += Data[Voice.Position] * Voice.Gain;
-			}
-			++Voice.Position;
-		}
-		Scratch[i] = ToPcm(Mix * EffectsVolume);
-	}
-
-	for (int32 v = Voices.Num() - 1; v >= 0; --v)
-	{
-		if (Voices[v].Position >= Bank[static_cast<int32>(Voices[v].Sound)].Num())
-		{
-			Voices.RemoveAt(v);
-		}
-	}
-
-	EffectsWave->QueueAudio(reinterpret_cast<const uint8*>(Scratch.GetData()), Needed * static_cast<int32>(sizeof(int16)));
-}
-
-void UTouchlineAudioComponent::BuildSoundBank()
-{
-	using namespace TouchlineAudioDsp;
-
-	auto Buffer = [this](ESfx Sound) -> TArray<float>&
-	{
-		return Bank[static_cast<int32>(Sound)];
-	};
-
-	// Pitch-dropping body thump plus a filtered noise click.
-	auto Thump = [this](TArray<float>& Out, float Duration, float StartHz, float EndHz, float Body, float Click, float Smoothing)
-	{
-		Out.SetNumZeroed(Samples(Duration));
-		float Phase = 0.f;
-		float Lp = 0.f;
-		for (int32 i = 0; i < Out.Num(); ++i)
-		{
-			const float T = i * InvSampleRate;
-			const float Hz = EndHz + (StartHz - EndHz) * FMath::Exp(-T * 35.f);
-			Phase += UE_TWO_PI * Hz * InvSampleRate;
-			Lp += (Noise() - Lp) * Smoothing;
-			const float Tone = FMath::Sin(Phase) * FMath::Exp(-T * 5.f / Duration) * Body;
-			const float Snap = Lp * FMath::Exp(-T * 90.f) * Click;
-			Out[i] = (Tone + Snap) * Envelope(T, Duration, 0.002f, 0.02f);
-		}
-	};
-
-	Thump(Buffer(ESfx::Kick), 0.20f, 190.f, 55.f, 0.85f, 0.7f, 0.45f);
-	Thump(Buffer(ESfx::Touch), 0.08f, 240.f, 130.f, 0.45f, 0.35f, 0.25f);
-	Thump(Buffer(ESfx::Save), 0.22f, 160.f, 80.f, 0.55f, 1.1f, 0.6f);
-
-	// Tackle: turf scrape with a dull thud.
-	{
-		TArray<float>& Out = Buffer(ESfx::Tackle);
-		Out.SetNumZeroed(Samples(0.32f));
-		float Lp = 0.f;
-		for (int32 i = 0; i < Out.Num(); ++i)
-		{
-			const float T = i * InvSampleRate;
-			Lp += (Noise() - Lp) * 0.18f;
-			const float Thud = FMath::Sin(UE_TWO_PI * 85.f * T) * FMath::Exp(-T * 22.f) * 0.6f;
-			Out[i] = (Lp * FMath::Exp(-T * 9.f) * 0.9f + Thud) * Envelope(T, 0.32f, 0.01f, 0.08f);
-		}
-	}
-
-	// Post: inharmonic metallic partials.
-	{
-		TArray<float>& Out = Buffer(ESfx::Post);
-		Out.SetNumZeroed(Samples(0.9f));
-		for (int32 i = 0; i < Out.Num(); ++i)
-		{
-			const float T = i * InvSampleRate;
-			const float Ring = FMath::Sin(UE_TWO_PI * 523.f * T) * FMath::Exp(-T * 5.f) * 0.40f
-				+ FMath::Sin(UE_TWO_PI * 1381.f * T) * FMath::Exp(-T * 7.f) * 0.28f
-				+ FMath::Sin(UE_TWO_PI * 2417.f * T) * FMath::Exp(-T * 10.f) * 0.18f
-				+ FMath::Sin(UE_TWO_PI * 3893.f * T) * FMath::Exp(-T * 16.f) * 0.10f;
-			Out[i] = Ring * Envelope(T, 0.9f, 0.001f, 0.1f);
-		}
-	}
-
-	// Net ripple: soft bright noise swish.
-	{
-		TArray<float>& Out = Buffer(ESfx::Net);
-		Out.SetNumZeroed(Samples(0.45f));
-		float Lp = 0.f;
-		for (int32 i = 0; i < Out.Num(); ++i)
-		{
-			const float T = i * InvSampleRate;
-			const float In = Noise();
-			Lp += (In - Lp) * 0.3f;
-			Out[i] = (In - Lp) * 0.35f * FMath::Exp(-T * 7.f) * Envelope(T, 0.45f, 0.03f, 0.1f);
-		}
-	}
-
-	// Pea whistle: two close tones with a fast trill and a little breath.
-	auto Blast = [this](TArray<float>& Out, float Start, float Duration)
-	{
-		const int32 First = Samples(Start);
-		const int32 Count = Samples(Duration);
-		if (Out.Num() < First + Count)
-		{
-			Out.SetNumZeroed(First + Count);
-		}
-		float PhaseA = 0.f;
-		float PhaseB = 0.f;
-		for (int32 i = 0; i < Count; ++i)
-		{
-			const float T = i * InvSampleRate;
-			const float Trill = FMath::Sin(UE_TWO_PI * 34.f * T);
-			PhaseA += UE_TWO_PI * (2850.f + 90.f * Trill) * InvSampleRate;
-			PhaseB += UE_TWO_PI * (3120.f + 90.f * Trill) * InvSampleRate;
-			const float Tone = FMath::Sin(PhaseA) * 0.32f + FMath::Sin(PhaseB) * 0.20f + Noise() * 0.05f;
-			Out[First + i] += Tone * (0.78f + 0.22f * Trill) * Envelope(T, Duration, 0.012f, 0.04f);
-		}
-	};
-
-	Blast(Buffer(ESfx::WhistleShort), 0.f, 0.35f);
-	Blast(Buffer(ESfx::WhistleLong), 0.f, 0.65f);
-	Blast(Buffer(ESfx::WhistleFullTime), 0.f, 0.30f);
-	Blast(Buffer(ESfx::WhistleFullTime), 0.45f, 0.30f);
-	Blast(Buffer(ESfx::WhistleFullTime), 0.90f, 0.95f);
 }

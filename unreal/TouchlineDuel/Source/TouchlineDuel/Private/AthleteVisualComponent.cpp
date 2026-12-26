@@ -1,5 +1,6 @@
 #include "AthleteVisualComponent.h"
 #include "FootballerCharacter.h"
+#include "MatchReferee.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/TextRenderComponent.h"
 #include "Engine/StaticMesh.h"
@@ -58,30 +59,37 @@ namespace AthleteRig
 UAthleteVisualComponent::UAthleteVisualComponent()
 {
 	PrimaryComponentTick.bCanEverTick = true;
+	PrimaryComponentTick.bStartWithTickEnabled = false;
 
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> SphereFinder(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> CylinderFinder(TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> CubeFinder(TEXT("/Engine/BasicShapes/Cube.Cube"));
 	static ConstructorHelpers::FObjectFinder<UMaterialInterface> MaterialFinder(TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
 
-	UStaticMesh* Sphere = SphereFinder.Object;
-	UStaticMesh* Cylinder = CylinderFinder.Object;
-	UStaticMesh* Cube = CubeFinder.Object;
-	UMaterialInterface* BaseMaterial = MaterialFinder.Object;
+	Sphere = SphereFinder.Object;
+	Cylinder = CylinderFinder.Object;
+	Cube = CubeFinder.Object;
+	BaseMaterial = MaterialFinder.Object;
+}
+
+void UAthleteVisualComponent::Build()
+{
+	if (BodyPivot) return;
 
 	auto MakePivot = [this](const FName Name, USceneComponent* InParent, const FVector& Location) -> USceneComponent*
 	{
-		USceneComponent* Pivot = CreateDefaultSubobject<USceneComponent>(Name);
+		USceneComponent* Pivot = NewObject<USceneComponent>(GetOwner(), Name);
 		Pivot->SetupAttachment(InParent);
 		Pivot->SetRelativeLocation(Location);
+		Pivot->RegisterComponent();
 		return Pivot;
 	};
 
 	// Size is in cm; BasicShapes are 100 cm and centred.
-	auto MakePart = [this, BaseMaterial](const FName Name, USceneComponent* InParent, UStaticMesh* Shape,
+	auto MakePart = [this](const FName Name, USceneComponent* InParent, UStaticMesh* Shape,
 		const FVector& Location, const FVector& Size, bool bShadow) -> UStaticMeshComponent*
 	{
-		UStaticMeshComponent* Part = CreateDefaultSubobject<UStaticMeshComponent>(Name);
+		UStaticMeshComponent* Part = NewObject<UStaticMeshComponent>(GetOwner(), Name);
 		Part->SetupAttachment(InParent);
 		Part->SetStaticMesh(Shape);
 		Part->SetMaterial(0, BaseMaterial);
@@ -91,6 +99,7 @@ UAthleteVisualComponent::UAthleteVisualComponent()
 		Part->SetGenerateOverlapEvents(false);
 		Part->SetCanEverAffectNavigation(false);
 		Part->SetCastShadow(bShadow);
+		Part->RegisterComponent();
 		return Part;
 	};
 
@@ -131,14 +140,13 @@ UAthleteVisualComponent::UAthleteVisualComponent()
 			FVector(0.f, 0.f, -12.f), FVector(17.f, 17.f, 24.f), false));
 		SkinParts.Add(MakePart(Named(TEXT("Knee")), KneePivot[i], Sphere,
 			FVector::ZeroVector, FVector(12.f, 12.f, 12.f), false));
-		// Socks match the shirt
-		ShirtParts.Add(MakePart(Named(TEXT("Shin")), KneePivot[i], Cylinder,
+		SockParts.Add(MakePart(Named(TEXT("Shin")), KneePivot[i], Cylinder,
 			FVector(0.f, 0.f, -ShinLen * 0.5f), FVector(11.f, 11.f, ShinLen), true));
 		BootParts.Add(MakePart(Named(TEXT("Boot")), AnklePivot[i], Cube,
 			FVector(6.f, 0.f, -3.f), FVector(25.f, 11.f, 8.f), false));
 	}
 
-	NumberText = CreateDefaultSubobject<UTextRenderComponent>(TEXT("ShirtNumber"));
+	NumberText = NewObject<UTextRenderComponent>(GetOwner(), TEXT("ShirtNumber"));
 	NumberText->SetupAttachment(SpinePivot);
 	NumberText->SetRelativeLocation(FVector(-13.5f, 0.f, 32.f));
 	NumberText->SetRelativeRotation(FRotator(0.f, 180.f, 0.f)); // readable from behind
@@ -150,6 +158,15 @@ UAthleteVisualComponent::UAthleteVisualComponent()
 	NumberText->SetGenerateOverlapEvents(false);
 	NumberText->SetCanEverAffectNavigation(false);
 	NumberText->SetCastShadow(false);
+	NumberText->RegisterComponent();
+
+	SetComponentTickEnabled(true);
+	ApplyKit();
+}
+
+USceneComponent* UAthleteVisualComponent::RightHand() const
+{
+	return HandMesh[1];
 }
 
 void UAthleteVisualComponent::BeginPlay()
@@ -168,7 +185,6 @@ void UAthleteVisualComponent::BeginPlay()
 		IdleTime = Player->PlayerId * 0.73f; // de-synchronise idles
 		RunPhase = Player->PlayerId * 1.37f;
 	}
-	ApplyKit();
 }
 
 void UAthleteVisualComponent::SetKit(FLinearColor Shirt, FLinearColor Shorts, FLinearColor Skin, FLinearColor Hair, int32 Number, bool bKeeper)
@@ -184,10 +200,9 @@ void UAthleteVisualComponent::SetKit(FLinearColor Shirt, FLinearColor Shorts, FL
 
 void UAthleteVisualComponent::ApplyKit()
 {
-	// Never create dynamic materials on class default objects; BeginPlay re-applies.
-	if (IsTemplate() || !IsRegistered())
+	if (!BodyPivot)
 	{
-		return;
+		return; // Build applies it
 	}
 
 	auto Paint = [](UStaticMeshComponent* Part, const FLinearColor& Color)
@@ -203,6 +218,7 @@ void UAthleteVisualComponent::ApplyKit()
 	};
 
 	for (UStaticMeshComponent* Part : ShirtParts) { Paint(Part, ShirtColor); }
+	for (UStaticMeshComponent* Part : SockParts) { Paint(Part, ShirtNumber ? ShirtColor : ShortsColor); }
 	for (UStaticMeshComponent* Part : ShortsParts) { Paint(Part, ShortsColor); }
 	for (UStaticMeshComponent* Part : SkinParts) { Paint(Part, SkinColor); }
 	for (UStaticMeshComponent* Part : HairParts) { Paint(Part, HairColor); }
@@ -221,7 +237,7 @@ void UAthleteVisualComponent::ApplyKit()
 
 	if (NumberText)
 	{
-		NumberText->SetText(FText::AsNumber(ShirtNumber));
+		NumberText->SetText(ShirtNumber ? FText::AsNumber(ShirtNumber) : FText::GetEmpty());
 		const bool bLightShirt = ShirtColor.GetLuminance() > 0.45f;
 		NumberText->SetTextRenderColor(bLightShirt ? FColor(15, 20, 35) : FColor::White);
 	}
@@ -232,18 +248,17 @@ void UAthleteVisualComponent::TickComponent(float DeltaTime, ELevelTick TickType
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 	using namespace AthleteRig;
 
-	const AFootballerCharacter* Player = Cast<AFootballerCharacter>(GetOwner());
-	if (!Player || DeltaTime <= KINDA_SMALL_NUMBER || Player->IsHidden())
-	{
-		return;
-	}
+	const AActor* Athlete = GetOwner();
+	if (!Athlete || DeltaTime <= KINDA_SMALL_NUMBER || Athlete->IsHidden()) return;
+	const AFootballerCharacter* Player = Cast<AFootballerCharacter>(Athlete);
+	const AMatchReferee* Referee = Cast<AMatchReferee>(Athlete);
 
 	// --- Movement analysis ---
-	const FVector Location = Player->GetActorLocation();
-	const float Yaw = Player->GetActorRotation().Yaw;
-	const FVector Forward = Player->GetActorForwardVector();
-	const FVector Right = Player->GetActorRightVector();
-	FVector Vel = Player->GetVelocity();
+	const FVector Location = Athlete->GetActorLocation();
+	const float Yaw = Athlete->GetActorRotation().Yaw;
+	const FVector Forward = Athlete->GetActorForwardVector();
+	const FVector Right = Athlete->GetActorRightVector();
+	FVector Vel = Player && Player->bBeingBooked ? Player->DesiredVelocityCm : Athlete->GetVelocity();
 	Vel.Z = 0.f;
 
 	if (FVector::DistSquared2D(Location, PreviousLocation) > FMath::Square(300.f))
@@ -318,7 +333,7 @@ void UAthleteVisualComponent::TickComponent(float DeltaTime, ELevelTick TickType
 	Pose[HeadPitch] -= SmoothedLeanPitch * 0.5f;
 	Pose[RootRoll] += SmoothedLeanRoll;
 
-	if (Player->bIsJockeying)
+	if (Player && Player->bIsJockeying)
 	{
 		Pose[HipL] += 22.f; Pose[HipR] += 22.f;
 		Pose[KneeL] += 38.f; Pose[KneeR] += 38.f;
@@ -328,7 +343,7 @@ void UAthleteVisualComponent::TickComponent(float DeltaTime, ELevelTick TickType
 	}
 
 	// Keeper set position when slow, or while waiting out the dive reaction delay
-	const bool bDiveWaiting = bIsKeeper && Player->DiveTimer > 0.f && Player->DiveDelay > 0.f;
+	const bool bDiveWaiting = bIsKeeper && Player && Player->DiveTimer > 0.f && Player->DiveDelay > 0.f;
 	const float ReadyTarget = bIsKeeper ? (bDiveWaiting ? 1.f : 1.f - SpeedAlpha * 2.f) : 0.f;
 	KeeperReady = FMath::FInterpTo(KeeperReady, FMath::Clamp(ReadyTarget, 0.f, 1.f), DeltaTime, 10.f);
 	if (KeeperReady > 0.01f)
@@ -346,9 +361,9 @@ void UAthleteVisualComponent::TickComponent(float DeltaTime, ELevelTick TickType
 	}
 
 	// --- Action tracking ---
-	EFootballerMotion Motion = Player->MotionTimer > 0.f ? Player->CurrentMotion : EFootballerMotion::None;
-	float Timer = Player->MotionTimer;
-	if (bIsKeeper && Player->DiveTimer > 0.f)
+	EFootballerMotion Motion = Player && Player->MotionTimer > 0.f ? Player->CurrentMotion : EFootballerMotion::None;
+	float Timer = Player ? Player->MotionTimer : 0.f;
+	if (bIsKeeper && Player && Player->DiveTimer > 0.f)
 	{
 		if (bDiveWaiting && Motion == EFootballerMotion::KeeperDive)
 		{
@@ -481,6 +496,23 @@ void UAthleteVisualComponent::TickComponent(float DeltaTime, ELevelTick TickType
 			Act[ShoulderOutL] = Act[ShoulderOutR] = 45.f;
 			break;
 		}
+		case EFootballerMotion::Fall:
+		{
+			const float Land = Ramp(0.17f, 0.3f, P);
+			Weight = Ramp(0.f, 0.22f, P) * (1.f - Ramp(0.45f, 1.f, P));
+			Act[Plant] = 0.f;
+			Act[RootPitch] = -86.f;
+			Act[RootRoll] = Act[RootYaw] = 0.f;
+			Act[SpinePitch] = 4.f;
+			Act[HeadPitch] = 18.f;
+			Act[HipL] = Act[HipR] = 0.f;
+			Act[KneeL] = Act[KneeR] = 12.f;
+			Act[ShoulderL] = Act[ShoulderR] = FMath::Lerp(85.f, 28.f, Land);
+			Act[ShoulderOutL] = Act[ShoulderOutR] = 25.f;
+			Act[ElbowL] = Act[ElbowR] = FMath::Lerp(30.f, 116.f, Land);
+			Act[PelvisZ] = FMath::Lerp(-42.f, -69.f, Land);
+			break;
+		}
 		case EFootballerMotion::Stumble:
 		{
 			const float Flail = FMath::Sin(P * UE_TWO_PI * 2.f);
@@ -525,6 +557,23 @@ void UAthleteVisualComponent::TickComponent(float DeltaTime, ELevelTick TickType
 		Blend(Pose, Act, Weight);
 	}
 
+	if (Player && Player->bBeingBooked)
+	{
+		Pose[HeadPitch] = -16.f;
+		Pose[SpinePitch] -= 5.f;
+	}
+	if (Referee)
+	{
+		const FRefereeSignal& Signal = Referee->GetSignal();
+		const FRotator Aim = Signal.Point.Rotation();
+		Pose[ShoulderL] = FMath::Lerp(Pose[ShoulderL], 90.f + static_cast<float>(Aim.Pitch), Signal.PointWeight);
+		Pose[ElbowL] *= 1.f - Signal.PointWeight;
+		Pose[ShoulderOutL] *= 1.f - Signal.PointWeight;
+		Pose[ShoulderR] = FMath::Lerp(Pose[ShoulderR], FMath::Lerp(-22.f, 174.f, Signal.Lift), Signal.Reach);
+		Pose[ElbowR] = FMath::Lerp(Pose[ElbowR], 58.f * (1.f - Signal.Lift), Signal.Reach);
+		Pose[ShoulderOutR] = FMath::Lerp(Pose[ShoulderOutR], 3.f, Signal.Reach);
+	}
+
 	// --- Keep the lower foot on the turf for upright poses ---
 	float Reach = 0.f;
 	for (int32 i = 0; i < 2; ++i)
@@ -535,6 +584,7 @@ void UAthleteVisualComponent::TickComponent(float DeltaTime, ELevelTick TickType
 		Reach = FMath::Max(Reach, (ThighLen * FMath::Cos(Thigh) + ShinLen * FMath::Cos(Shin)) * FMath::Cos(Out));
 	}
 	const float Drop = FMath::Max(0.f, ThighLen + ShinLen - Reach) * Pose[Plant];
+	if (Motion == EFootballerMotion::Fall) Pose[PelvisZ] = FMath::Max(Pose[PelvisZ], Reach + Drop - ThighLen - ShinLen);
 
 	// --- Apply ---
 	BodyPivot->SetRelativeLocationAndRotation(
@@ -546,7 +596,7 @@ void UAthleteVisualComponent::TickComponent(float DeltaTime, ELevelTick TickType
 	for (int32 i = 0; i < 2; ++i)
 	{
 		const float Side = i == 0 ? -1.f : 1.f;
-		ShoulderPivot[i]->SetRelativeRotation(FRotator(Pose[ShoulderL + i], 0.f, -Side * Pose[ShoulderOutL + i]));
+		ShoulderPivot[i]->SetRelativeRotation(FRotator(Pose[ShoulderL + i], i == 0 && Referee ? Referee->GetSignal().Point.Rotation().Yaw * Referee->GetSignal().PointWeight : 0.f, -Side * Pose[ShoulderOutL + i]));
 		ElbowPivot[i]->SetRelativeRotation(FRotator(Pose[ElbowL + i], 0.f, 0.f));
 		HipPivot[i]->SetRelativeRotation(FRotator(Pose[HipL + i], 0.f, -Side * Pose[HipOutL + i]));
 		KneePivot[i]->SetRelativeRotation(FRotator(-Pose[KneeL + i], 0.f, 0.f));

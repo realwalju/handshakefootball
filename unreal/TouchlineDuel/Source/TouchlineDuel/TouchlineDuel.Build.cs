@@ -12,6 +12,7 @@ public class TouchlineDuel : ModuleRules
 			"CoreUObject",
 			"Engine",
 			"InputCore",
+			"ApplicationCore",
 			"EnhancedInput",
 			"AIModule",
 			"UMG"
@@ -20,7 +21,11 @@ public class TouchlineDuel : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"Slate",
-			"SlateCore"
+			"SlateCore",
+			"Json",
+			"RHI",
+			"RenderCore",
+			"ProceduralMeshComponent"
 		});
 	}
 }

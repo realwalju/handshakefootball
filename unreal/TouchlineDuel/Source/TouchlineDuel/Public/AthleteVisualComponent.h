@@ -5,6 +5,8 @@
 #include "TouchlineTypes.h"
 #include "AthleteVisualComponent.generated.h"
 
+class UMaterialInterface;
+class UStaticMesh;
 class UStaticMeshComponent;
 class UTextRenderComponent;
 class AFootballerCharacter;
@@ -25,12 +27,21 @@ public:
 	virtual void BeginPlay() override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
+	/** Creates the figure. Nothing exists, and nothing ticks, until this is called. */
+	void Build();
+	USceneComponent* RightHand() const;
+
 	/** Safe to call before or after BeginPlay. */
 	UFUNCTION(BlueprintCallable, Category = "Touchline|Visuals")
 	void SetKit(FLinearColor Shirt, FLinearColor Shorts, FLinearColor Skin, FLinearColor Hair, int32 Number, bool bKeeper);
 
 private:
 	void ApplyKit();
+
+	UPROPERTY() TObjectPtr<UStaticMesh> Sphere;
+	UPROPERTY() TObjectPtr<UStaticMesh> Cylinder;
+	UPROPERTY() TObjectPtr<UStaticMesh> Cube;
+	UPROPERTY() TObjectPtr<UMaterialInterface> BaseMaterial;
 
 	// Joint pivots (unscaled). Index 0 = left, 1 = right.
 	UPROPERTY() TObjectPtr<USceneComponent> BodyPivot;
@@ -44,6 +55,7 @@ private:
 
 	// Meshes grouped by kit colour
 	UPROPERTY() TArray<TObjectPtr<UStaticMeshComponent>> ShirtParts;
+	UPROPERTY() TArray<TObjectPtr<UStaticMeshComponent>> SockParts;
 	UPROPERTY() TArray<TObjectPtr<UStaticMeshComponent>> ShortsParts;
 	UPROPERTY() TArray<TObjectPtr<UStaticMeshComponent>> SkinParts;
 	UPROPERTY() TArray<TObjectPtr<UStaticMeshComponent>> HairParts;

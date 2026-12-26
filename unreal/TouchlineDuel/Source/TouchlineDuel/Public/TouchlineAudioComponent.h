@@ -6,16 +6,15 @@
 
 class ATouchlineGameMode;
 class UAudioComponent;
-class USoundWaveProcedural;
+class USoundAttenuation;
+class USoundBase;
+class USoundConcurrency;
 
 /**
- * Fully synthesized match audio (no asset files).
- * Two procedural mono streams, both fed from the game thread in TickComponent:
- *   - Crowd: continuous ambience with a long queue lead (hitch tolerant).
- *   - SFX:   software-mixed one-shots with a short queue lead (low latency).
- * Add to ATouchlineGameMode with CreateDefaultSubobject.
+ * What the match sounds like. Whatever the ball meets is heard there and then, as hard as it was hit; the crowd
+ * follows the play, sings when it is quiet and answers what happens. The sounds come from Tools/make_sounds.py.
  */
-UCLASS(ClassGroup = (Touchline), meta = (BlueprintSpawnableComponent))
+UCLASS(Config = GameUserSettings)
 class TOUCHLINEDUEL_API UTouchlineAudioComponent : public UActorComponent
 {
 	GENERATED_BODY()
@@ -24,92 +23,83 @@ public:
 	UTouchlineAudioComponent();
 
 	virtual void BeginPlay() override;
-	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Touchline|Audio", meta = (ClampMin = "0.0", ClampMax = "2.0"))
-	float CrowdVolume = 0.7f;
+	/** 0 to 10, remembered between sessions. */
+	int32 GetVolume() const { return Volume; }
+	void SetVolume(int32 NewVolume);
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Touchline|Audio", meta = (ClampMin = "0.0", ClampMax = "2.0"))
-	float EffectsVolume = 1.0f;
+	/** The stands alone, 0 to 10. */
+	int32 GetCrowdVolume() const { return CrowdVolume; }
+	void SetCrowdVolume(int32 NewVolume);
 
 private:
-	enum class ESfx : uint8
-	{
-		Kick,
-		Touch,
-		Tackle,
-		Save,
-		Post,
-		Net,
-		WhistleShort,
-		WhistleLong,
-		WhistleFullTime,
-		Count
-	};
+	enum class EPitchSound : uint8 { Touch, Kick, KickHard, Header, Glove, Body, Tackle, Slide, Bounce, Post, Net, Board, Count };
+	enum class ECrowdSound : uint8 { Goal, Ooh, Groan, Boo, Applause, WhistleShort, WhistleLong, WhistleEnd, Count };
+	enum class ELoop : uint8 { Murmur, Buzz, SongCoral, SongSky, Count };
 
-	struct FVoice
-	{
-		ESfx Sound = ESfx::Kick;
-		int32 Position = 0; // negative = samples of delay remaining
-		float Gain = 1.f;
-	};
+	UPROPERTY(Config)
+	int32 Volume = 8;
 
-	/** Chamberlin state-variable filter. */
-	struct FFilter
-	{
-		float Low = 0.f;
-		float Band = 0.f;
-	};
+	UPROPERTY(Config)
+	int32 CrowdVolume = 7;
 
-	UFUNCTION()
-	void HandleMatchEvent(FName EventName, FString DetailText);
+	float CrowdGain() const;
 
-	void BuildSoundBank();
-	void CreateStream(TObjectPtr<USoundWaveProcedural>& OutWave, TObjectPtr<UAudioComponent>& OutPlayer);
-	void PlaySfx(ESfx Sound, float Gain = 1.f, float DelaySeconds = 0.f);
-	void Surge(float Amount, float HoldSeconds);
-	void WatchBall();
-	void FillCrowd(float LeadSeconds);
-	void FillEffects(float LeadSeconds);
-	float Noise();
-
-	UPROPERTY(Transient)
-	TObjectPtr<USoundWaveProcedural> CrowdWave;
-
-	UPROPERTY(Transient)
-	TObjectPtr<USoundWaveProcedural> EffectsWave;
-
-	UPROPERTY(Transient)
-	TObjectPtr<UAudioComponent> CrowdPlayer;
-
-	UPROPERTY(Transient)
-	TObjectPtr<UAudioComponent> EffectsPlayer;
+	void ApplyVolume() const;
 
 	UPROPERTY(Transient)
 	TObjectPtr<ATouchlineGameMode> Match;
 
-	TArray<float> Bank[static_cast<int32>(ESfx::Count)];
-	TArray<FVoice> Voices;
-	TArray<int16> Scratch;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<USoundBase>> Kept;
 
-	uint32 NoiseState = 0x9E3779B9u;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UAudioComponent>> Loops;
 
-	// Crowd synthesis state
-	FFilter MurmurFilter;
-	FFilter RoarLowFilter;
-	FFilter RoarHighFilter;
-	float CrowdLevel = 0.2f;
-	float SurgeLevel = 0.f;
-	float SurgeHold = 0.f;
-	float PressureLevel = 0.f;
-	float WobblePhaseA = 0.f;
-	float WobblePhaseB = 0.f;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<USoundBase>> Calls;
 
-	// Ball observation (kicks without events, post hits)
-	bool bHadOwner = false;
-	FVector PrevBallLocation = FVector::ZeroVector;
-	FVector PrevBallVelocity = FVector::ZeroVector;
-	double LastImpactTime = -10.0;
-	double LastPostTime = -10.0;
+	UPROPERTY(Transient)
+	TObjectPtr<USoundAttenuation> Placed;
+
+	UPROPERTY(Transient)
+	TObjectPtr<USoundConcurrency> FewAtOnce;
+
+	TArray<USoundBase*> PitchSounds[static_cast<int32>(EPitchSound::Count)];	// each with its variations
+	USoundBase* CrowdSounds[static_cast<int32>(ECrowdSound::Count)] = {};
+	float PitchSince[static_cast<int32>(EPitchSound::Count)];
+	float CrowdSince[static_cast<int32>(ECrowdSound::Count)];
+
+	struct FCue
+	{
+		ECrowdSound Sound;
+		float Gain;
+		float Wait;
+	};
+	TArray<FCue> Cues;
+
+	FRandomStream Dice;				// its own, so that sound never changes how a match plays out
+	TSet<int32> Sliding;
+	float Tension = 0.f;			// how near the ball is to the goal under attack
+	float Excitement = 0.f;			// jumps with events, then dies away
+	float ShotInAir = 0.f;			// seconds left in which a miss counts as one
+	float Presence = 0.f;			// everything: lower behind menus
+	int32 Singing = -1;				// team
+	int32 NextToSing = 0;
+	float NextCall = 4.f;			// seconds to the next voice on its own
+	int32 LastCall = -1;
+
+	USoundBase* Load(const FString& Name);
+	void Play(EPitchSound Sound, float Gain, const FVector& Place);
+	void Say(ECrowdSound Sound, float Gain, float Wait = 0.f);
+
+	UFUNCTION()
+	void HandleMatchEvent(FName EventName, FString DetailText);
+
+	void ListenToBall();
+	void ListenToSlides();
+	void LeadSongs(bool bPlaying);
+	void CallOut(float DeltaTime, float Heat);
+	void MixCrowd(float DeltaTime);
 };

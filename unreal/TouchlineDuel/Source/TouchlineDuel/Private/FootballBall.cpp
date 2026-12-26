@@ -1,22 +1,23 @@
 #include "FootballBall.h"
 #include "FootballerCharacter.h"
+#include "TouchlineGameMode.h"
 #include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Materials/MaterialInterface.h"
+#include "HAL/IConsoleManager.h"
 #include "UObject/ConstructorHelpers.h"
-#include <cmath>
 
 namespace
 {
-	constexpr float GroundRollForceCm = 100.f;  // 1.0 m/s^2 rolling decel baseline (10x sim ROLL=10)
-	constexpr float GroundDragRate    = 0.48f;
-	constexpr float GroundOffsetCm    = GroundRollForceCm / GroundDragRate;
+	// Overridable at launch (-dpcvars=td.Ball.Drag=1.1) so tuning runs need no rebuild.
+	TAutoConsoleVariable<float> CVarDrag(TEXT("td.Ball.Drag"), 1.f, TEXT("Scales air resistance."));
+	TAutoConsoleVariable<float> CVarLift(TEXT("td.Ball.Lift"), 1.f, TEXT("Scales how much spin bends the ball."));
+	TAutoConsoleVariable<float> CVarBounce(TEXT("td.Ball.Bounce"), 0.63f, TEXT("Vertical restitution on turf."));
+	TAutoConsoleVariable<float> CVarGrip(TEXT("td.Ball.Grip"), 0.45f, TEXT("Sliding friction on turf."));
+	TAutoConsoleVariable<float> CVarRoll(TEXT("td.Ball.Roll"), 0.88f, TEXT("Rolling resistance on turf, m/s^2."));
 
-	float TravelIntegral(float K, float T)
-	{
-		return -std::expm1(-K * T) / K;
-	}
+	constexpr float StepsPerSecond = 240.f;
 }
 
 AFootballBall::AFootballBall()
@@ -25,13 +26,7 @@ AFootballBall::AFootballBall()
 
 	CollisionSphere = CreateDefaultSubobject<USphereComponent>(TEXT("CollisionSphere"));
 	CollisionSphere->InitSphereRadius(TouchlinePitch::BallRadiusCm);
-	CollisionSphere->SetCollisionProfileName(TEXT("PhysicsActor"));
-	CollisionSphere->SetSimulatePhysics(true);
-	CollisionSphere->SetEnableGravity(true);
-	CollisionSphere->SetLinearDamping(0.f); // Drag is applied explicitly in UpdateFreeFlightForces to match solvers
-	CollisionSphere->SetAngularDamping(0.35f);
-	CollisionSphere->BodyInstance.bUseCCD = true;
-	CollisionSphere->BodyInstance.SetMassOverride(0.43f, true); // SetMassOverrideInKg is not safe during CDO construction
+	CollisionSphere->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	RootComponent = CollisionSphere;
 
 	BallMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("BallMesh"));
@@ -54,14 +49,18 @@ AFootballBall::AFootballBall()
 	}
 }
 
+void AFootballBall::BeginPlay()
+{
+	Super::BeginPlay();
+	SetupVisual();
+}
+
 void AFootballBall::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
 
-	if (PickupLockTimer > 0.f)
-	{
-		PickupLockTimer = FMath::Max(0.f, PickupLockTimer - DeltaTime);
-	}
+	PickupLockTimer = FMath::Max(0.f, PickupLockTimer - DeltaTime);
+	SinceTouched += DeltaTime;
 
 	if (bHasActivePass)
 	{
@@ -71,15 +70,14 @@ void AFootballBall::Tick(float DeltaTime)
 			bHasActivePass = false;
 			IntendedReceiver = nullptr;
 		}
+		// Whoever has been brought down does not get there any more.
+		if (IntendedReceiver && (IntendedReceiver->bSentOff || IntendedReceiver->IsDown())) IntendedReceiver = nullptr;
 	}
 
-	if (OwnerPlayer != nullptr)
+	LastContact = BallPhysics::Contact();
+	if (ATouchlineGameMode* Game = GetWorld()->GetAuthGameMode<ATouchlineGameMode>())
 	{
-		UpdatePossessedDribble(DeltaTime);
-	}
-	else
-	{
-		UpdateFreeFlightForces(DeltaTime);
+		Game->StepBallPlay(DeltaTime);
 	}
 }
 
@@ -87,9 +85,9 @@ void AFootballBall::SetPossession(AFootballerCharacter* NewOwner, float LockSeco
 {
 	OwnerPlayer = NewOwner;
 	PickupLockTimer = LockSeconds;
+	bInHands = false;
 	bIsActiveShot = false;
 	bIsFinesseShot = false;
-	SpinRate = 0.f;
 	bHasActivePass = false;
 	IntendedReceiver = nullptr;
 	OffsideFlaggedPlayerIds.Empty();
@@ -98,80 +96,153 @@ void AFootballBall::SetPossession(AFootballerCharacter* NewOwner, float LockSeco
 	{
 		LastTouchPlayer = NewOwner;
 		LastTouchTeam = NewOwner->Team;
-		TetherVelocity = NewOwner->GetVelocity();
-
-		CollisionSphere->SetSimulatePhysics(false);
-		CollisionSphere->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
 	}
-	else
+}
+
+void AFootballBall::Play(AFootballerCharacter* By, const FVector& VelocityCm, const FVector& SpinRadPerSec, bool bKeepsControl)
+{
+	const BallPhysics::Vec Before = Motion.Vel;
+	Motion.Vel = BallFromWorld(VelocityCm);
+	Motion.Spin = { SpinRadPerSec.X, SpinRadPerSec.Y, SpinRadPerSec.Z };
+	Motion.bGrounded = VelocityCm.Z < 40.f && Motion.Pos.Z < TouchlinePitch::BallRadiusCm * 0.01 + 0.01;
+	LastContact.Add(BallPhysics::Played, (Motion.Vel - Before).Size(), Motion.Pos);
+	PathLocations.Reset();
+	SinceTouched = 0.f;
+
+	// Whatever it was before, a pass or a shot or a restart, that is over.
+	SetPossession(bKeepsControl ? By : nullptr, 0.f);
+	bDirectRestart = false;
+	if (By != nullptr)
 	{
-		CollisionSphere->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
-		CollisionSphere->SetSimulatePhysics(true);
+		LastTouchPlayer = By;
+		LastTouchTeam = By->Team;
 	}
 }
 
 void AFootballBall::ReleaseForKick(
 	const FVector& LaunchOrigin,
 	const FVector& LaunchVelocityCm,
-	float CurlSpin,
+	const FVector& SpinRadPerSec,
 	bool bShot,
 	bool bFinesse,
 	AFootballerCharacter* Kicker,
 	float LockSeconds)
 {
-	OwnerPlayer = nullptr;
-	bDirectRestart = false;
+	Motion.Pos = BallFromWorld(LaunchOrigin);
+	Motion.bInNet = false;
+	Play(Kicker, LaunchVelocityCm, SpinRadPerSec, false);
 	PickupLockTimer = LockSeconds;
 	bIsActiveShot = bShot;
 	bIsFinesseShot = bShot && bFinesse;
-	SpinRate = CurlSpin;
-
-	if (Kicker != nullptr)
-	{
-		LastTouchPlayer = Kicker;
-		LastTouchTeam = Kicker->Team;
-	}
-
-	SetActorLocation(LaunchOrigin, false, nullptr, ETeleportType::TeleportPhysics);
-
-	CollisionSphere->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
-	CollisionSphere->SetSimulatePhysics(true);
-	CollisionSphere->SetPhysicsLinearVelocity(LaunchVelocityCm);
-
-	// Give the ball physical backspin / topspin + yaw curl for realistic Chaos rolling/rebounds
-	const FVector HorizontalDir = FVector(LaunchVelocityCm.X, LaunchVelocityCm.Y, 0.f).GetSafeNormal();
-	const FVector RollAxis = FVector::CrossProduct(FVector::UpVector, HorizontalDir);
-	const float RollAngularSpeed = LaunchVelocityCm.Size2D() / FMath::Max(1.f, TouchlinePitch::BallRadiusCm);
-	CollisionSphere->SetPhysicsAngularVelocityInRadians(RollAxis * RollAngularSpeed + FVector::UpVector * (CurlSpin * 18.f));
+	Place();
 }
 
-void AFootballBall::ResetBallAt(const FVector& WorldLocation)
+void AFootballBall::TakeInHands(AFootballerCharacter* Keeper)
 {
-	OwnerPlayer = nullptr;
-	bHasActivePass = false;
-	IntendedReceiver = nullptr;
-	bIsActiveShot = false;
-	bIsFinesseShot = false;
-	bDirectRestart = false;
-	SpinRate = 0.f;
-	PickupLockTimer = 0.f;
-	TetherVelocity = FVector::ZeroVector;
-	OffsideFlaggedPlayerIds.Empty();
+	LastContact.Add(BallPhysics::Played, Motion.Vel.Size(), Motion.Pos);
+	SetPossession(Keeper, 0.f);
+	bInHands = true;
+	SinceTouched = 0.f;
+}
 
-	CollisionSphere->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
-	CollisionSphere->SetSimulatePhysics(true);
-	SetActorLocation(WorldLocation + FVector(0.f, 0.f, TouchlinePitch::BallRadiusCm), false, nullptr, ETeleportType::TeleportPhysics);
-	CollisionSphere->SetPhysicsLinearVelocity(FVector::ZeroVector);
-	CollisionSphere->SetPhysicsAngularVelocityInRadians(FVector::ZeroVector);
+void AFootballBall::ResetBallAt(const FVector& Spot)
+{
+	SetPossession(nullptr, 0.f);
+	bDirectRestart = false;
+	SinceTouched = 0.f;
+
+	Motion = BallPhysics::State();
+	Motion.Pos = BallFromWorld(FVector(Spot.X, Spot.Y, TouchlinePitch::BallRadiusCm));
+	Motion.bGrounded = true;
+	Place(ETeleportType::TeleportPhysics);
+}
+
+void AFootballBall::Place(ETeleportType Jump)
+{
+	PathLocations.Reset();
+	SetActorLocation(BallToWorld(Motion.Pos), false, nullptr, Jump);
 }
 
 FVector AFootballBall::GetBallVelocity() const
 {
-	if (OwnerPlayer != nullptr)
+	return BallToWorld(Motion.Vel);
+}
+
+void AFootballBall::ReadPath(const TArray<FVector>& Samples, float Seconds, FVector& Out) const
+{
+	if (PathLocations.IsEmpty())
 	{
-		return TetherVelocity;
+		PathVelocities.Reset();
+		PathLocations.Add(BallToWorld(Motion.Pos));
+		PathVelocities.Add(BallToWorld(Motion.Vel));
+		int32 Step = 0;
+		BallPhysics::Forecast(GetTuning(), GetPitch(), Motion, PathSeconds, [this, &Step](double, const BallPhysics::State& S, const BallPhysics::Contact&)
+		{
+			if (++Step % 2 == 0)
+			{
+				PathLocations.Add(BallToWorld(S.Pos));
+				PathVelocities.Add(BallToWorld(S.Vel));
+			}
+			return true;
+		}, 0.5 * PathStep);
 	}
-	return CollisionSphere ? CollisionSphere->GetPhysicsLinearVelocity() : FVector::ZeroVector;
+	const float At = FMath::Clamp(Seconds / PathStep, 0.f, Samples.Num() - 1.f);
+	const int32 Low = FMath::FloorToInt32(At);
+	Out = FMath::Lerp(Samples[Low], Samples[FMath::Min(Low + 1, Samples.Num() - 1)], At - Low);
+}
+
+FVector AFootballBall::LocationIn(float Seconds) const
+{
+	FVector Out;
+	ReadPath(PathLocations, Seconds, Out);
+	return Out;
+}
+
+FVector AFootballBall::VelocityIn(float Seconds) const
+{
+	FVector Out;
+	ReadPath(PathVelocities, Seconds, Out);
+	return Out;
+}
+
+const BallPhysics::Tuning& AFootballBall::GetTuning()
+{
+	static BallPhysics::Tuning Tuning;
+	static uint64 Frame = MAX_uint64;
+	if (Frame != GFrameCounter)
+	{
+		Frame = GFrameCounter;
+		const BallPhysics::Tuning Base;
+		Tuning.Radius = TouchlinePitch::BallRadiusCm * 0.01;
+		Tuning.DragSlow = Base.DragSlow * CVarDrag.GetValueOnGameThread();
+		Tuning.DragFast = Base.DragFast * CVarDrag.GetValueOnGameThread();
+		Tuning.LiftScale = Base.LiftScale * CVarLift.GetValueOnGameThread();
+		Tuning.LiftMax = Base.LiftMax * CVarLift.GetValueOnGameThread();
+		Tuning.Bounce = CVarBounce.GetValueOnGameThread();
+		Tuning.Grip = CVarGrip.GetValueOnGameThread();
+		Tuning.RollResistance = CVarRoll.GetValueOnGameThread();
+	}
+	return Tuning;
+}
+
+const BallPhysics::Pitch& AFootballBall::GetPitch()
+{
+	static const BallPhysics::Pitch Pitch = []
+	{
+		BallPhysics::Pitch P;
+		P.HalfLength = TouchlinePitch::HalfLengthCm * 0.01;
+		P.HalfWidth = TouchlinePitch::HalfWidthCm * 0.01;
+		P.GoalHalfWidth = TouchlinePitch::GoalHalfWidthCm * 0.01;
+		P.GoalHeight = TouchlinePitch::CrossbarHeightCm * 0.01;
+		P.PostRadius = TouchlinePitch::GoalPostRadiusCm * 0.01;
+		P.NetDepth = TouchlinePitch::NetDepthCm * 0.01;
+		P.NetTopDepth = TouchlinePitch::NetTopDepthCm * 0.01;
+		P.BoardX = TouchlinePitch::BoardXCm * 0.01;
+		P.BoardY = TouchlinePitch::BoardYCm * 0.01;
+		P.BoardHeight = TouchlinePitch::BoardHeightCm * 0.01;
+		return P;
+	}();
+	return Pitch;
 }
 
 float AFootballBall::GetBallHeightAboveTurf() const
@@ -179,167 +250,91 @@ float AFootballBall::GetBallHeightAboveTurf() const
 	return FMath::Max(0.f, GetActorLocation().Z - TouchlinePitch::BallRadiusCm);
 }
 
-void AFootballBall::UpdatePossessedDribble(float DeltaTime)
+AFootballerCharacter* AFootballBall::Advance(float Elapsed, float Seconds, TConstArrayView<FBallObstacle> Obstacles)
 {
-	if (!IsValid(OwnerPlayer) || DeltaTime <= KINDA_SMALL_NUMBER)
+	if (Seconds <= 0.f) return nullptr;
+	if (bInHands && IsValid(OwnerPlayer))
 	{
-		SetPossession(nullptr, 0.f);
-		return;
+		FollowHands(Seconds);
+		return nullptr;
 	}
 
-	const FVector PlayerPos = OwnerPlayer->GetActorLocation();
-	const FVector PlayerVel = OwnerPlayer->GetVelocity();
-	const FVector Facing = OwnerPlayer->GetActorForwardVector().GetSafeNormal2D();
-
-	const float SpeedCm = PlayerVel.Size2D();
-	const float RunRatio = FMath::Clamp(SpeedCm / TouchlinePitch::DribbleSprintCm, 0.f, 1.f);
-	DribbleTouchPhase += (SpeedCm / TouchlinePitch::SimToCm) * DeltaTime * 0.235f;
-
-	if (bDirectRestart && (SpeedCm > 100.f || OwnerPlayer->PossessionTime > 0.8f))
+	AFootballerCharacter* CameOff = nullptr;
+	const int32 Steps = FMath::Clamp(FMath::CeilToInt32(Seconds * StepsPerSecond - 0.01f), 1, 48);
+	const float Dt = Seconds / Steps;
+	for (int32 i = 0; i < Steps; ++i)
 	{
-		bDirectRestart = false;
+		const BallPhysics::Vec Before = Motion.Pos;
+		const BallPhysics::Contact Hit = BallPhysics::Step(GetTuning(), GetPitch(), Motion, Dt);
+		LastContact.Events |= Hit.Events;
+		if (Hit.Speed > LastContact.Speed)
+		{
+			LastContact.Speed = Hit.Speed;
+			LastContact.Point = Hit.Point;
+		}
+		const float Now = Elapsed + i * Dt;
+		for (const FBallObstacle& Part : Obstacles)
+		{
+			BallPhysics::Limb Limb;
+			Limb.A = BallFromWorld(Part.A + Part.VelocityA * Now);
+			Limb.B = BallFromWorld(Part.B + Part.VelocityB * Now);
+			Limb.MoveA = BallFromWorld(Part.VelocityA * Dt);
+			Limb.MoveB = BallFromWorld(Part.VelocityB * Dt);
+			Limb.Radius = Part.RadiusCm * 0.01;
+			Limb.Bounce = Part.Bounce;
+			if (const double Speed = BallPhysics::HitLimb(GetTuning(), Motion, Before, Limb, Dt); Speed > 0.0)
+			{
+				LastContact.Add(BallPhysics::HitBody, Speed, Motion.Pos);
+				CameOff = Part.Player;
+			}
+		}
 	}
+	if (CameOff) SinceTouched = 0.f;
+	Place();
 
-	const float ReachCm = OwnerPlayer->bIsJockeying
-		? 47.f
-		: 52.f + RunRatio * RunRatio * (54.f + 36.f * FMath::Sin(DribbleTouchPhase))
-			// Sprinting knocks the ball further ahead between touches, leaving it exposed.
-			+ (OwnerPlayer->bIsSprinting ? RunRatio * 75.f * (0.5f + 0.5f * FMath::Sin(DribbleTouchPhase)) : 0.f);
-	const float LateralCm = RunRatio * FMath::Sin(DribbleTouchPhase * 0.5f) * 16.5f;
-	const FVector RightVec(-Facing.Y, Facing.X, 0.f);
-
-	const FVector DesiredPos(
-		PlayerPos.X + Facing.X * ReachCm + RightVec.X * LateralCm,
-		PlayerPos.Y + Facing.Y * ReachCm + RightVec.Y * LateralCm,
-		TouchlinePitch::BallRadiusCm
-	);
-
-	const float Rate = OwnerPlayer->ControlSettlingTime > 0.f ? 12.f : (OwnerPlayer->bIsJockeying ? 30.f : 22.f - RunRatio * 9.f);
-	const float Decay = FMath::Exp(-Rate * DeltaTime);
-
-	FVector Pos = GetActorLocation();
-	for (int32 Axis = 0; Axis < 2; ++Axis)
-	{
-		const float Target = Axis == 0 ? DesiredPos.X : DesiredPos.Y;
-		const float PVel = Axis == 0 ? PlayerVel.X : PlayerVel.Y;
-		const float BVel = Axis == 0 ? TetherVelocity.X : TetherVelocity.Y;
-		const float BPos = Axis == 0 ? Pos.X : Pos.Y;
-
-		const float Offset = BPos - Target + PVel * DeltaTime;
-		const float Relative = BVel - PVel;
-		const float C = Relative + Rate * Offset;
-
-		const float NextPos = Target + (Offset + C * DeltaTime) * Decay;
-		const float NextVel = PVel + (Relative - Rate * C * DeltaTime) * Decay;
-
-		if (Axis == 0) { Pos.X = NextPos; TetherVelocity.X = NextVel; }
-		else           { Pos.Y = NextPos; TetherVelocity.Y = NextVel; }
-	}
-	Pos.Z = TouchlinePitch::BallRadiusCm;
-	TetherVelocity.Z = 0.f;
-
-	SetActorLocation(Pos, false, nullptr, ETeleportType::TeleportPhysics);
-
-	// Visually rotate ball proportionally to travel along turf
-	const float TravelDist = TetherVelocity.Size2D() * DeltaTime;
-	if (TravelDist > 0.01f)
-	{
-		const FVector MoveDir = TetherVelocity.GetSafeNormal2D();
-		const FVector SpinAxis = FVector::CrossProduct(FVector::UpVector, MoveDir);
-		const FQuat DeltaRot(SpinAxis, TravelDist / TouchlinePitch::BallRadiusCm);
-		BallMesh->AddWorldRotation(DeltaRot);
-	}
+	const FVector Spin(Motion.Spin.X, Motion.Spin.Y, Motion.Spin.Z);
+	const float Angle = Spin.Size() * Seconds;
+	if (Angle > 0.0001f) BallMesh->AddWorldRotation(FQuat(Spin.GetSafeNormal(), Angle));
+	return CameOff;
 }
 
-void AFootballBall::UpdateFreeFlightForces(float DeltaTime)
+void AFootballBall::FollowHands(float DeltaTime)
 {
-	if (!CollisionSphere || !CollisionSphere->IsSimulatingPhysics())
-	{
-		return;
-	}
-
-	const FVector Vel = CollisionSphere->GetPhysicsLinearVelocity();
-	const float Speed2D = Vel.Size2D();
-	const float Height = GetBallHeightAboveTurf();
-	const bool bOnTurf = Height <= 3.f && FMath::Abs(Vel.Z) <= 25.f;
-
-	// Apply Magnus lateral curl force (spin around Z creates force perpendicular to velocity)
-	if (FMath::Abs(SpinRate) > 0.005f && Speed2D > 120.f)
-	{
-		const FVector LateralDir(-Vel.Y, Vel.X, 0.f);
-		const float SpinDecay = FMath::Exp((bOnTurf ? -2.4f : -0.42f) * DeltaTime);
-		const FVector MagnusAccel = LateralDir * (SpinRate * MagnusStrength);
-		CollisionSphere->AddForce(MagnusAccel, NAME_None, true);
-		SpinRate *= SpinDecay;
-		if (bOnTurf && Speed2D < 280.f)
-		{
-			SpinRate = 0.f;
-		}
-	}
-
-	// Exponential air drag vs turf rolling drag
-	if (Speed2D > 5.f)
-	{
-		if (bOnTurf)
-		{
-			const FVector HorizontalDir = FVector(Vel.X, Vel.Y, 0.f) / Speed2D;
-			const FVector RollDecel = -HorizontalDir * (GroundRollForceCm + GroundRollingDrag * Speed2D);
-			CollisionSphere->AddForce(RollDecel, NAME_None, true);
-		}
-		else
-		{
-			CollisionSphere->AddForce(FVector(-Vel.X, -Vel.Y, 0.f) * AirDragRate, NAME_None, true);
-		}
-	}
+	// Gathered in rather than snapped to the gloves.
+	const FVector Here = GetActorLocation();
+	const FVector Next = FMath::VInterpTo(Here + OwnerPlayer->GetVelocity() * DeltaTime, OwnerPlayer->GetHandsLocation(), DeltaTime, 13.f);
+	Motion = BallPhysics::State();
+	Motion.Pos = BallFromWorld(Next);
+	Motion.Vel = BallFromWorld((Next - Here) / DeltaTime);
+	Place();
 }
 
 float AFootballBall::ComputeRollDistanceCm(float SpeedCm, float DurationSeconds)
 {
-	const float StopT = FMath::Loge(1.f + SpeedCm / GroundOffsetCm) / GroundDragRate;
-	const float T = FMath::Min(DurationSeconds, StopT);
-	return (SpeedCm + GroundOffsetCm) * TravelIntegral(GroundDragRate, T) - GroundOffsetCm * T;
-}
-
-float AFootballBall::ComputeRequiredRollSpeedCm(float DistanceCm, float DurationSeconds)
-{
-	const float Denom = FMath::Max(0.001f, TravelIntegral(GroundDragRate, DurationSeconds));
-	return (DistanceCm + GroundOffsetCm * DurationSeconds) / Denom - GroundOffsetCm;
-}
-
-FVector AFootballBall::SolveShotLaunchVelocity(
-	const FVector& Origin,
-	const FVector& GoalTarget,
-	float DesiredSpeedCm,
-	float CurlSpin,
-	float TargetHeightCm)
-{
-	const FVector2D Chord(GoalTarget.X - Origin.X, GoalTarget.Y - Origin.Y);
-	const float Distance = FMath::Max(100.f, Chord.Size());
-	const float ChordAngle = FMath::Atan2(Chord.Y, Chord.X);
-	constexpr float GravityCm = 980.f;
-	constexpr float Drag = 0.12f;
-
-	float Flight = FMath::Clamp(
-		-FMath::Loge(FMath::Max(0.03f, 1.f - Distance * Drag / FMath::Max(1200.f, DesiredSpeedCm))) / Drag,
-		0.08f, 3.6f);
-	const float RelTargetZ = TargetHeightCm - (Origin.Z - TouchlinePitch::BallRadiusCm);
-	float Vz = (RelTargetZ + 0.5f * GravityCm * Flight * Flight) / Flight;
-	float Deflection = 0.f;
-
-	for (int32 Iter = 0; Iter < 3; ++Iter)
+	BallPhysics::State S;
+	S.Vel = { SpeedCm * 0.01, 0.0, 0.0 };
+	S.Spin = { 0.0, S.Vel.X / GetTuning().Radius, 0.0 };
+	S.bGrounded = true;
+	BallPhysics::Pitch Open;
+	Open.HalfLength = Open.BoardX = Open.BoardY = 1.e6;
+	double Distance = 0.0;
+	BallPhysics::Forecast(GetTuning(), Open, S, DurationSeconds, [&Distance](double, const BallPhysics::State& N, const BallPhysics::Contact&)
 	{
-		const float Arc = CurlSpin * TravelIntegral(0.42f, Flight);
-		const float SimX = DesiredSpeedCm * TravelIntegral(Drag, Flight) * FMath::Cos(Arc * 0.5f);
-		const float SimY = DesiredSpeedCm * TravelIntegral(Drag, Flight) * FMath::Sin(Arc * 0.5f);
-		const float SimD = FMath::Max(1.f, std::hypot(SimX, SimY));
-		Deflection = FMath::Atan2(SimY, SimX);
-		Flight = FMath::Clamp(Flight * (Distance / SimD), 0.08f, 3.6f);
-		Vz = (RelTargetZ + 0.5f * GravityCm * Flight * Flight) / Flight;
-	}
+		Distance = N.Pos.X;
+		return N.Vel.X > 0.0;
+	}, 1.0 / 60.0);
+	return static_cast<float>(Distance * 100.0);
+}
 
-	const float LaunchAngle = ChordAngle - Deflection;
-	return FVector(
-		FMath::Cos(LaunchAngle) * DesiredSpeedCm,
-		FMath::Sin(LaunchAngle) * DesiredSpeedCm,
-		Vz);
+bool AFootballBall::IsHeadedForGoal(float AttackSign) const
+{
+	const BallPhysics::Pitch& Pitch = GetPitch();
+	bool bGoal = false;
+	BallPhysics::Forecast(GetTuning(), Pitch, Motion, 4.0, [&](double, const BallPhysics::State& S, const BallPhysics::Contact&)
+	{
+		if (S.Pos.X * AttackSign < Pitch.HalfLength) return true;
+		bGoal = FMath::Abs(S.Pos.Y) < Pitch.GoalHalfWidth && S.Pos.Z < Pitch.GoalHeight;
+		return false;
+	});
+	return bGoal;
 }

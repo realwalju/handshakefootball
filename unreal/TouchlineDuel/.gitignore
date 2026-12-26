@@ -2,6 +2,7 @@ Binaries/
 DerivedDataCache/
 Intermediate/
 Saved/
+__pycache__/
 .vs/
 .vsconfig
 *.sln
@@ -11,6 +12,7 @@ Saved/
 *.sdf
 *.VC.db
 *.VC.opendb
+__pycache__/
 Build/
 !Source/**
 !Config/**
@@ -19,3 +21,4 @@ Build/
 # Epic sample assets copied in locally (from Game Animation Sample); not redistributed
 Content/Characters/
 Content/Misc/
+__pycache__/

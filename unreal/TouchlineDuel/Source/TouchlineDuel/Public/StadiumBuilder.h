@@ -10,10 +10,11 @@ class UInstancedStaticMeshComponent;
 class UMaterialInterface;
 class UMaterialInstanceDynamic;
 class USpotLightComponent;
+class UTextureRenderTarget2D;
 
 /**
- * Procedurally constructs a full 105x68m broadcast-ready stadium at BeginPlay
- * using only built-in engine primitive meshes and BasicShapeMaterial.
+ * Builds the 105x68m pitch and the stadium around it at BeginPlay, from engine shapes and the meshes in
+ * /Game/Touchline that Tools/make_stands.py and Tools/make_crowd.py generate.
  * Tags itself "TouchlinePitch" so TouchlineGameMode skips its fallback cube turf.
  */
 UCLASS()
@@ -25,28 +26,17 @@ public:
 	AStadiumBuilder();
 
 	virtual void BeginPlay() override;
-
-	/** True switches sun/sky lighting to twilight/night with stronger floodlights. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stadium|Lighting")
-	bool bNightMatch = false;
-
-	/** Spawns sun, sky atmosphere, skylight, and fog only if missing from the level. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stadium|Lighting")
-	bool bAutoSpawnLightingIfMissing = true;
+	virtual void Tick(float DeltaTime) override;
 
 	/** Populates tiered stands with instanced spectators. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stadium|Crowd")
 	bool bPopulateCrowd = true;
 
-	/** Kept false by default so South (+Y) Broadcast/Sideline/FullPitch cameras stay unobstructed. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stadium|Geometry")
-	bool bBuildSouthStand = false;
-
 	/** Deterministic seed for crowd distribution and jersey colors. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stadium|Crowd")
 	int32 RandomSeed = 42;
 
-	/** Builds the stadium geometry and lighting (safe to call once; idempotent). */
+	/** Builds the stadium geometry (safe to call once; idempotent). */
 	UFUNCTION(BlueprintCallable, Category = "Stadium")
 	void BuildStadium();
 
@@ -87,17 +77,43 @@ private:
 	void AddSphereInstance(const FString& BucketKey, const FLinearColor& Color, const FVector& CenterCm, const FVector& ScaleDiameterCm, bool bCastShadow = true);
 	void AddSolidBoxComponent(const FName& CompName, const FVector& CenterCm, const FVector& SizeCm, const FLinearColor* OptionalVisualColor, const FString& MaterialKey, bool bHiddenInGame = false);
 
-	void BuildTurfAndStripes();
-	void BuildPitchMarkings();
-	void BuildGoalsAndNets();
-	void BuildCornerFlagsAndDugouts();
+	void BuildTurf();
+	void BuildGoals();
+	void BuildCornerFlags();
+	void BuildDugouts();
 	void BuildAdBoards();
-	void BuildStandsAndCrowd();
+	void BuildStands();
+	void BuildSurroundings();
+	void BuildSeatsAndCrowd();
+	void SeatBenches();
 	void BuildFloodlights();
-	void SpawnLightingIfMissing();
 
-	void AddLineSegment(const FVector2D& StartCm, const FVector2D& EndCm, float LineWidthCm, float CenterZCm);
-	void AddArcMarkings(const FVector2D& CenterCm, float RadiusCm, float StartAngleDeg, float EndAngleDeg, int32 Segments, float LineWidthCm, float CenterZCm);
-	void BuildStandSide(const FString& SideName, const FVector& OriginCm, float LengthCm, float FacingYawDeg, int32 NumRows, bool bBuildRoof, FRandomStream& Rng);
-	void BuildSingleGoal(float SideSign);
+	// Stands and crowd. Everything south of the pitch is hidden while a camera looks out from in or above it.
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<USceneComponent>> SouthParts;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> CrowdMaterial;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UTextureRenderTarget2D> ScreenPicture;
+
+	FString ScreenText;
+	bool bSouthVisible = true;
+
+	/** How excited each team's supporters are: 0 dejected, about 0.2 watching, 1 a goal. */
+	float Mood[2] = { 0.2f, 0.2f };
+	float Cheer[2] = { 0.f, 0.f };	// seconds of celebration left
+	float Gasp[2] = { 0.f, 0.f };	// seconds of rising for a chance left
+	float Tension = 0.f;
+	int32 LastScore[2] = { 0, 0 };
+
+	UStaticMeshComponent* AddStandMesh(const TCHAR* MeshName, const FTransform& Where, bool bSouth);
+	UInstancedStaticMeshComponent* AddStandInstances(const TCHAR* MeshName, const TArray<FTransform>& Where, const TArray<float>& Data, int32 DataPerInstance, bool bSouth);
+	void UpdateSouthStand();
+	void UpdateCrowdMood(float DeltaTime);
+	void UpdateScreens();
+
+	UFUNCTION()
+	void HandleMatchEvent(FName EventName, FString DetailText);
 };
